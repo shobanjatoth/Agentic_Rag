@@ -38,78 +38,6 @@ graph TD
     Responder -.-> Memory[(LangGraph MemorySaver\nin-process RAM)]
 ```
 
-### Scalable Enterprise (v2 — current)
-
-Four independent microservices, event-driven ingestion, persistent memory, semantic caching, and full IaC via Terraform.
-
-```mermaid
-graph TB
-    subgraph UI ["Interface Layer"]
-        CHAT["Streamlit Chat UI\n(Cloud Run — Public)"]
-        EAPP["Streamlit Eval App\n(Cloud Run — Public)"]
-    end
-
-    subgraph BACKEND ["Backend API — Cloud Run (Public)"]
-        API["⚡ FastAPI /query"]
-        G1{"🛡️ Gate 1\nNeMo Guardrails"}
-        G2{"⚡ Gate 2\nRedis Semantic Cache\n~50ms HIT"}
-        subgraph AGENT ["LangGraph Agent"]
-            PL["🗺️ Planner"]
-            RT["🔍 Retriever"]
-            RS["💬 Responder"]
-        end
-        MEM[("💾 PostgresSaver\nCloud SQL Postgres 15\npersists across restarts")]
-    end
-
-    subgraph INGEST ["Ingestion — Cloud Run (Internal)"]
-        EA["📡 Eventarc\nobject.finalized"]
-        SVC["Ingestion Service\nPOST /ingest"]
-        DOCAI["Google Document AI"]
-        VEMB["Vertex AI\ntext-embedding-004"]
-    end
-
-    subgraph EVALS ["Evals — Cloud Run (Public)"]
-        RAGAS["RAGAS Metrics\n5 experiments"]
-        TC["Tool Correctness\nJaccard"]
-        HIST[("💾 GCS\nEval History")]
-    end
-
-    subgraph GCP ["GCP Private Network"]
-        REDIS[("🔴 Redis Memorystore\nprivate IP — semantic cache")]
-        SQL[("🐘 Cloud SQL\nunix socket")]
-        QD[("🗄️ Qdrant Cloud\nVector DB")]
-        GCS1[("☁️ GCS Raw Bucket")]
-        GCS2[("☁️ GCS Processed Bucket")]
-    end
-
-    subgraph GATEWAY ["LLM Gateway"]
-        PK["🔀 Portkey"]
-        LLM1["Groq Llama 3.3 70B"]
-        LLM2["Groq Fallback 8B"]
-    end
-
-    CHAT -->|query| API
-    EAPP -->|BACKEND_URL| API
-    API --> G1 --> G2
-    G2 -->|HIT| CHAT
-    G2 -->|MISS| PL
-    PL --> RT --> QD --> RT
-    RT --> RS --> PK --> LLM1
-    PK -.->|fallback| LLM2
-    RS --> MEM --> PL
-    RS -->|cache| G2
-    G2 --- REDIS
-
-    GCS1 -->|event| EA --> SVC
-    SVC --> DOCAI --> SVC
-    SVC --> VEMB --> QD
-    SVC --> GCS2
-
-    EAPP --> RAGAS --> HIST
-    EAPP --> TC --> HIST
-
-    MEM --- SQL
-```
 
 ---
 
@@ -167,14 +95,7 @@ graph TB
 │   ├── ingestion.Dockerfile      # DocAI + Qdrant + parsers
 │   └── evals.Dockerfile          # RAGAS + Vertex AI + Streamlit
 │
-├── terraform/
-│   ├── main.tf                   # VPC, GCS buckets, Redis, Eventarc SA IAM
-│   ├── cloud_run.tf              # All 4 Cloud Run services + public IAM
-│   ├── database.tf               # Cloud SQL Postgres 15
-│   ├── ingestion.tf              # Ingestion service + Eventarc trigger (POST /ingest)
-│   ├── variables.tf              # Input variable declarations
-│   ├── provider.tf               # GCP + hashicorp/time providers
-│   └── output.tf                 # backend_url, ui_url, evals_url, ingestion_url
+      # backend_url, ui_url, evals_url, ingestion_url
 │
 ├── notebooks/
 │   ├── 01_guardrails.ipynb       # NeMo Guardrails walkthrough
@@ -183,10 +104,7 @@ graph TB
 │
 ├── DATA/
 │   └── true_data/                # Golden documents (Kubernetes, Databricks)
-│
-├── DOCS/                         # 24 architectural and operational guides
-├── cloudbuild.yaml               # Parallel build of all 4 Docker images
-├── cloudbuild-evals.yaml         # Targeted evals-only rebuild
+
 ├── requirements.txt              # Monolith / local dev dependencies
 ├── requirements-backend.txt      # Backend service dependencies
 ├── requirements-evals.txt        # Evals service dependencies
@@ -209,13 +127,13 @@ graph TB
 | Reranking | FlashRank (local, zero-latency) |
 | Embeddings | **Vertex AI text-embedding-004** |
 | Document Parsing | Google Document AI (PDF OCR) |
-| Auto-Ingestion | GCS → Eventarc → Cloud Run (internal) |
+| Auto-Ingestion | 
 | Evaluation | RAGAS (5 metrics) + Jaccard Tool Correctness |
-| Eval Storage | GCS (`eval-results/` prefix, persists across restarts) |
+| Eval Storage |
 | Observability | Pydantic Logfire + LangSmith + Portkey Dashboard |
-| Compute | Google Cloud Run (4 independent microservices) |
+| Compute |
 | IaC | Terraform (VPC, Cloud SQL, Redis, Eventarc, Cloud Run) |
-| CI/CD | Google Cloud Build (parallel 4-image build) |
+| CI/CD 
 | Networking | Direct VPC Egress (no connector) |
 
 ---
