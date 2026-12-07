@@ -127,11 +127,8 @@ graph TD
 | Reranking | FlashRank (local, zero-latency) |
 | Embeddings | **Vertex AI text-embedding-004** |
 | Document Parsing | Google Document AI (PDF OCR) |
-| Auto-Ingestion | 
 | Evaluation | RAGAS (5 metrics) + Jaccard Tool Correctness |
-| Eval Storage |
 | Observability | Pydantic Logfire + LangSmith + Portkey Dashboard |
-| Compute |
 | IaC | Terraform (VPC, Cloud SQL, Redis, Eventarc, Cloud Run) |
 | CI/CD 
 | Networking | Direct VPC Egress (no connector) |
@@ -187,30 +184,28 @@ Outputs: `backend_url`, `ui_url`, `evals_url`, `ingestion_url`
 
 | # | Guide | What it covers |
 |---|-------|---------------|
-| 1 | [System Overview](DOCS/01_SYSTEM_OVERVIEW.md) | High-level vision and end-to-end flow |
-| 2 | [Ingestion Engine](DOCS/02_INGESTION_ENGINE.md) | Document parsing and indexing pipeline |
-| 3 | [Node Intelligence](DOCS/03_NODE_INTELLIGENCE.md) | Planner, Retriever, Responder internals |
-| 4 | [Observability](DOCS/04_TRACING_AND_OBSERVABILITY.md) | Logfire + LangSmith tracing |
-| 5 | [GCP Prod Setup](DOCS/05_GCP_PROD_SETUP.md) | Step-by-step infrastructure provisioning (monolith) |
-| 6 | [Deployment Strategy](DOCS/06_DEPLOYMENT_STRATEGY.md) | Cloud Build and Cloud Run details |
-| 7 | [Env Variables](DOCS/07_ENVIRONMENT_VARIABLES.md) | Complete configuration dictionary |
-| 8 | [GCP Roles & Services](DOCS/08_GCP_ROLES_AND_SERVICES.md) | IAM and service breakdown |
-| 9 | [Infra Architecture](DOCS/09_INFRA_ARCHITECTURE.md) | The 3-tier cloud blueprint |
-| 10 | [Redis Caching](DOCS/10_REDIS_CACHING.md) | Semantic cache — cosine distance, Gate 2 design |
-| 11 | [Microservices Transition](DOCS/11_MICROSERVICES_TRANSITION.md) | Scaling beyond monolith |
-| 12 | [Known Gotchas](DOCS/12_KNOWN_GOTCHAS.md) | GCP quirks — Eventarc SA, HCL syntax, tfvars secrets |
-| 13 | [FlashRank Reranking](DOCS/13_FLASHRANK_RERANKING.md) | Local semantic reranker deep-dive |
-| 14 | [VPC Networking](DOCS/14_VPC_NETWORKING.md) | Direct VPC egress — Cloud SQL unix socket |
-| 15 | [Guardrails](DOCS/15_GUARDRAILS.md) | NeMo Guardrails implementation |
-| 16 | [LLM Gateway](DOCS/16_LLM_GATEWAY.md) | Portkey routing, fallback, and observability |
-| 17 | [Evals](DOCS/17_EVALS.md) | RAGAS metrics theory, token budget, rate limit strategy |
-| 18 | [Evals Pipeline](DOCS/18_EVALS_PIPELINE.md) | Live eval pipeline, GCS persistence, ~75 min runtime |
-| 19 | [Scaling Migration](DOCS/19_SCALING_ARCHITECTURE_MIGRATION.md) | Monolith → microservices roadmap (5 phases) |
-| 20 | [Postgres Memory](DOCS/20_STEP_2_POSTGRES_MEMORY.md) | PostgresSaver — unix socket, hybrid LOCAL_MODE |
-| 21 | [Eventarc Ingestion](DOCS/21_STEP_3_EVENTARC_INGESTION.md) | Event-driven ingestion — feedback loop fix, IAM |
-| 22 | [Semantic Cache](DOCS/22_STEP_4_SEMANTIC_CACHE.md) | Redis semantic cache — threshold tuning, business impact |
-| 23 | [Microservices & Docker](DOCS/23_MICROSERVICES_AND_CONTAINERIZATION.md) | 4 Dockerfiles, split requirements, layer caching |
-| 24 | [Terraform IaC](DOCS/24_INFRASTRUCTURE_AS_CODE_TERRAFORM.md) | Full Terraform reference — deployment order, gotchas |
+| 1 | [System Overview](DOCS/01_SYSTEM_OVERVIEW.md) | High-level vision and end-to-end system flow |
+| 2 | [Ingestion Engine](DOCS/02_INGESTION_ENGINE.md) | Document parsing, processing, chunking, and indexing pipeline |
+| 3 | [Node Intelligence](DOCS/03_NODE_INTELLIGENCE.md) | Planner, Retriever, and Responder internals |
+| 4 | [Observability](DOCS/04_TRACING_AND_OBSERVABILITY.md) | Logfire and LangSmith tracing, monitoring, and debugging |
+| 5 | [Deployment Strategy](DOCS/05_DEPLOYMENT_STRATEGY.md) | Docker-based deployment and environment configuration |
+| 6 | [Environment Variables](DOCS/06_ENVIRONMENT_VARIABLES.md) | Complete application configuration reference |
+| 7 | [Infrastructure Architecture](DOCS/07_INFRA_ARCHITECTURE.md) | Application architecture, networking, and service communication |
+| 8 | [Redis Caching](DOCS/08_REDIS_CACHING.md) | Semantic caching, cosine similarity, and Gate 2 design |
+| 9 | [Microservices Transition](DOCS/09_MICROSERVICES_TRANSITION.md) | Scaling from monolithic architecture to microservices |
+| 10 | [Known Gotchas](DOCS/10_KNOWN_GOTCHAS.md) | Common deployment, configuration, networking, and integration issues |
+| 11 | [FlashRank Reranking](DOCS/11_FLASHRANK_RERANKING.md) | Local semantic reranking implementation and optimization |
+| 12 | [Networking](DOCS/12_NETWORKING.md) | Service networking, database connectivity, and connection management |
+| 13 | [Guardrails](DOCS/13_GUARDRAILS.md) | NeMo Guardrails implementation and AI safety controls |
+| 14 | [LLM Gateway](DOCS/14_LLM_GATEWAY.md) | Portkey routing, model fallback, and LLM observability |
+| 15 | [Evals](DOCS/15_EVALS.md) | RAGAS metrics, evaluation theory, token budgets, and rate-limit strategies |
+| 16 | [Evals Pipeline](DOCS/16_EVALS_PIPELINE.md) | Automated evaluation pipeline, result persistence, and execution management |
+| 17 | [Scaling Migration](DOCS/17_SCALING_ARCHITECTURE_MIGRATION.md) | Monolith-to-microservices migration roadmap (5 phases) |
+| 18 | [Postgres Memory](DOCS/18_POSTGRES_MEMORY.md) | PostgresSaver, persistent conversation memory, and local development mode |
+| 19 | [Event-Driven Ingestion](DOCS/19_EVENT_DRIVEN_INGESTION.md) | Event-driven document ingestion, background processing, and feedback loop |
+| 20 | [Semantic Cache](DOCS/20_SEMANTIC_CACHE.md) | Redis semantic caching, similarity threshold tuning, and business impact |
+| 21 | [Microservices & Docker](DOCS/21_MICROSERVICES_AND_CONTAINERIZATION.md) | Dockerfiles, service separation, dependency management, and image optimization |
+| 22 | [Deployment & Configuration](DOCS/22_DEPLOYMENT_AND_CONFIGURATION.md) | Production deployment, environment management, and service orchestration |
 
 ---
 
