@@ -1,254 +1,413 @@
-# """
-# Semantic cache backed by Redis (Google Memorystore).
 
-# How it works:
-#   1. Embed the user query with Vertex AI (same model used for Qdrant search).
-#   2. Scan cached entries and compute cosine distance in numpy.
-#   3. If any stored query is within DISTANCE_THRESHOLD, return its cached answer.
-#   4. On a new answer, store query + embedding + answer with a TTL.
-
-# Scale note: linear scan is fine up to ~10k cached entries. For larger caches,
-# switch to redisvl with a FLAT or HNSW vector index.
-# """
-
-# import os
-# import json
-# import hashlib
-# import numpy as np
-# import logfire
-
-# DISTANCE_THRESHOLD = float(os.getenv("CACHE_DISTANCE_THRESHOLD", "0.15"))
-# CACHE_TTL = int(os.getenv("CACHE_TTL_SECONDS", "3600"))
-# KEY_PREFIX = "sem_cache:"
-
-# _client = None
-
-
-# def _get_client():
-#     global _client
-#     if _client is not None:
-#         return _client
-
-#     import redis
-
-#     _client = redis.Redis(
-#         host=os.getenv("REDIS_HOST", "localhost"),
-#         port=int(os.getenv("REDIS_PORT", "6379")),
-#         socket_connect_timeout=2,
-#         socket_timeout=2,
-#         decode_responses=False,
-#     )
-#     return _client
-
-
-# def _cosine_distance(a, b) -> float:
-#     a, b = np.array(a, dtype=np.float32), np.array(b, dtype=np.float32)
-#     norm_a, norm_b = np.linalg.norm(a), np.linalg.norm(b)
-#     if norm_a == 0 or norm_b == 0:
-#         return 1.0
-#     return float(1.0 - np.dot(a, b) / (norm_a * norm_b))
-
-
-# def check_cache(query: str) -> str | None:
-#     """
-#     Returns a cached answer if a semantically similar query exists, else None.
-#     Silent on all Redis / embedding errors so the main pipeline is never blocked.
-#     """
-#     if os.getenv("USE_SEMANTIC_CACHE", "false").lower() != "true":
-#         return None
-
-#     try:
-#         from app.services.retrieval.embedding import embed_query
-
-#         client = _get_client()
-#         query_vec = embed_query(query)
-
-#         for key in client.scan_iter(f"{KEY_PREFIX}*"):
-#             raw = client.get(key)
-#             if raw is None:
-#                 continue
-#             entry = json.loads(raw)
-#             dist = _cosine_distance(query_vec, entry["embedding"])
-#             if dist < DISTANCE_THRESHOLD:
-#                 logfire.info(f"⚡ Cache HIT (distance={dist:.3f}) for: {query[:60]}")
-#                 return entry["answer"]
-
-#     except Exception as e:
-#         logfire.warning(f"⚠️ Semantic cache check failed (non-fatal): {e}")
-
-#     return None
-
-
-# def set_cache(query: str, answer: str) -> None:
-#     """
-#     Stores query embedding + answer in Redis with a TTL.
-#     Silent on all errors.
-#     """
-#     if os.getenv("USE_SEMANTIC_CACHE", "false").lower() != "true":
-#         return
-
-#     try:
-#         from app.services.retrieval.embedding import embed_query
-
-#         client = _get_client()
-#         embedding = embed_query(query)
-
-#         entry = {
-#             "query": query,
-#             "answer": answer,
-#             "embedding": embedding,
-#         }
-
-#         key = f"{KEY_PREFIX}{hashlib.md5(query.encode()).hexdigest()}"
-#         client.set(key, json.dumps(entry), ex=CACHE_TTL)
-#         logfire.info(f"💾 Cached answer for: {query[:60]}")
-
-#     except Exception as e:
-#         logfire.warning(f"⚠️ Semantic cache set failed (non-fatal): {e}")
-
-
-
-
-
-
-
-
-
-
-
-import os
-import json
 import hashlib
+import json
 import logging
+import os
+import threading
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import redis
 
+from app.config import settings
+
+
 logger = logging.getLogger(__name__)
 
-DISTANCE_THRESHOLD = float(
-    os.getenv("CACHE_DISTANCE_THRESHOLD", "0.15")
-)
-CACHE_TTL = int(
-    os.getenv("CACHE_TTL_SECONDS", "3600")
-)
-
 KEY_PREFIX = "sem_cache:"
+BATCH_SIZE = 50
 
-_client = None
+_client: Optional[redis.Redis] = None
+_client_lock = threading.Lock()
 
 
-def _get_client():
+# --------------------------------------------------
+# 1. Configuration
+# --------------------------------------------------
+
+def _is_cache_enabled() -> bool:
+
+    value = getattr(
+        settings,
+        "USE_SEMANTIC_CACHE",
+        False,
+    )
+
+    if isinstance(value, bool):
+        return value
+
+    return str(value).strip().lower() == "true"
+
+
+def _get_distance_threshold() -> float:
+
+    value = getattr(
+        settings,
+        "CACHE_DISTANCE_THRESHOLD",
+        os.getenv("CACHE_DISTANCE_THRESHOLD", "0.15"),
+    )
+
+    threshold = float(value)
+
+    if not 0.0 <= threshold <= 2.0:
+        raise ValueError(
+            "CACHE_DISTANCE_THRESHOLD must be between 0 and 2."
+        )
+
+    return threshold
+
+
+def _get_cache_ttl() -> int:
+
+    value = getattr(
+        settings,
+        "CACHE_TTL_SECONDS",
+        os.getenv("CACHE_TTL_SECONDS", "3600"),
+    )
+
+    ttl = int(value)
+
+    if ttl <= 0:
+        raise ValueError(
+            "CACHE_TTL_SECONDS must be greater than zero."
+        )
+
+    return ttl
+
+
+def _get_redis_url() -> Optional[str]:
+
+    return (
+        getattr(settings, "REDIS_URL", None)
+        or os.getenv("REDIS_URL")
+    )
+
+
+# --------------------------------------------------
+# 2. Redis connection
+# --------------------------------------------------
+
+def _get_client() -> redis.Redis:
+    """
+    Initialize a thread-safe Redis connection.
+    """
+
     global _client
 
     if _client is not None:
         return _client
 
-    redis_url = os.getenv("REDIS_URL")
+    with _client_lock:
 
-    if not redis_url:
-        raise ValueError("REDIS_URL is not configured")
+        if _client is not None:
+            return _client
 
-    _client = redis.from_url(
-        redis_url,
-        socket_connect_timeout=5,
-        socket_timeout=5,
-        decode_responses=True,
-    )
+        redis_url = _get_redis_url()
 
-    _client.ping()
-    logger.info("Connected to Upstash Redis")
+        if not redis_url:
+            raise ValueError(
+                "REDIS_URL is not configured."
+            )
 
-    return _client
+        client = redis.from_url(
+            redis_url,
+            socket_connect_timeout=5,
+            socket_timeout=5,
+            decode_responses=True,
+        )
+
+        client.ping()
+
+        _client = client
+
+        logger.info(
+            "Successfully connected to Upstash Redis."
+        )
+
+        return _client
 
 
-def _cosine_distance(a, b) -> float:
-    a = np.array(a, dtype=np.float32)
-    b = np.array(b, dtype=np.float32)
+# --------------------------------------------------
+# 3. Conversation namespace
+# --------------------------------------------------
 
-    norm_a = np.linalg.norm(a)
-    norm_b = np.linalg.norm(b)
+def _get_namespace_prefix(
+    namespace: Optional[str] = None,
+) -> str:
+    """
+    Generate an isolated Redis key prefix for each conversation.
+    """
 
-    if norm_a == 0 or norm_b == 0:
+    if not namespace:
+        return KEY_PREFIX
+
+    namespace_hash = hashlib.sha256(
+        namespace.encode("utf-8")
+    ).hexdigest()[:16]
+
+    return f"{KEY_PREFIX}{namespace_hash}:"
+
+
+# --------------------------------------------------
+# 4. Cosine distance
+# --------------------------------------------------
+
+def _cosine_distance(
+    a: Any,
+    b: Any,
+) -> float:
+    """
+    Calculate cosine distance between two embeddings.
+    """
+
+    try:
+
+        vec_a = np.asarray(
+            a,
+            dtype=np.float32,
+        )
+
+        vec_b = np.asarray(
+            b,
+            dtype=np.float32,
+        )
+
+        if (
+            vec_a.ndim != 1
+            or vec_b.ndim != 1
+            or vec_a.shape != vec_b.shape
+        ):
+            return 1.0
+
+        if (
+            not np.all(np.isfinite(vec_a))
+            or not np.all(np.isfinite(vec_b))
+        ):
+            return 1.0
+
+        norm_a = float(np.linalg.norm(vec_a))
+        norm_b = float(np.linalg.norm(vec_b))
+
+        if norm_a == 0.0 or norm_b == 0.0:
+            return 1.0
+
+        similarity = float(
+            np.dot(vec_a, vec_b) / (norm_a * norm_b)
+        )
+
+        similarity = max(
+            -1.0,
+            min(1.0, similarity),
+        )
+
+        return 1.0 - similarity
+
+    except (ValueError, TypeError):
+        logger.warning(
+            "Invalid embedding encountered during cosine comparison."
+        )
+
         return 1.0
 
-    return float(
-        1.0 - np.dot(a, b) / (norm_a * norm_b)
-    )
 
+# --------------------------------------------------
+# 5. Semantic cache lookup
+# --------------------------------------------------
 
-def check_cache(query: str) -> str | None:
+def check_cache(
+    query: str,
+    namespace: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Find a semantically similar cached answer.
 
-    if os.getenv("USE_SEMANTIC_CACHE", "false").lower() != "true":
+    Searches only within the specified conversation namespace.
+    """
+
+    if (
+        not _is_cache_enabled()
+        or not query
+        or not query.strip()
+    ):
         return None
 
     try:
+
         from app.services.retrieval.embedding import embed_query
 
+        clean_query = query.strip()
+
         client = _get_client()
-        query_vec = embed_query(query)
 
-        for key in client.scan_iter(f"{KEY_PREFIX}*"):
-            raw = client.get(key)
+        query_embedding = embed_query(clean_query)
 
-            if raw is None:
-                continue
+        if not query_embedding:
+            return None
 
-            entry = json.loads(raw)
+        threshold = _get_distance_threshold()
 
-            distance = _cosine_distance(
-                query_vec,
-                entry["embedding"]
+        key_prefix = _get_namespace_prefix(namespace)
+
+        # Search only keys belonging to this namespace.
+        keys: List[str] = list(
+            client.scan_iter(
+                match=f"{key_prefix}*",
+                count=100,
             )
-
-            if distance < DISTANCE_THRESHOLD:
-                logger.info(
-                    "Semantic cache HIT (distance=%.3f)",
-                    distance
-                )
-                return entry["answer"]
-
-    except Exception as e:
-        logger.warning(
-            "Semantic cache check failed (non-fatal): %s",
-            e
         )
 
-    return None
+        if not keys:
+            logger.info("Semantic cache MISS.")
+            return None
+
+        best_answer = None
+        best_distance = threshold
+
+        # Process Redis entries in batches.
+        for index in range(0, len(keys), BATCH_SIZE):
+
+            batch_keys = keys[
+                index:index + BATCH_SIZE
+            ]
+
+            raw_values = client.mget(batch_keys)
+
+            for raw in raw_values:
+
+                if not raw:
+                    continue
+
+                try:
+
+                    entry: Dict[str, Any] = json.loads(raw)
+
+                    cached_embedding = entry.get(
+                        "embedding"
+                    )
+
+                    cached_answer = entry.get(
+                        "answer"
+                    )
+
+                    if (
+                        cached_embedding is None
+                        or not isinstance(cached_answer, str)
+                        or not cached_answer.strip()
+                    ):
+                        continue
+
+                    distance = _cosine_distance(
+                        query_embedding,
+                        cached_embedding,
+                    )
+
+                    if distance < best_distance:
+
+                        best_distance = distance
+                        best_answer = cached_answer
+
+                except (
+                    ValueError,
+                    TypeError,
+                ):
+
+                    logger.warning(
+                        "Skipping invalid Redis cache entry."
+                    )
+
+                    continue
+
+        if best_answer is not None:
+
+            logger.info(
+                "Semantic cache HIT | distance=%.4f | threshold=%.4f",
+                best_distance,
+                threshold,
+            )
+
+            return best_answer
+
+        logger.info("Semantic cache MISS.")
+
+        return None
+
+    except Exception:
+
+        logger.exception(
+            "Semantic cache lookup failed."
+        )
+
+        return None
 
 
-def set_cache(query: str, answer: str) -> None:
+# --------------------------------------------------
+# 6. Save semantic cache
+# --------------------------------------------------
 
-    if os.getenv("USE_SEMANTIC_CACHE", "false").lower() != "true":
+def set_cache(
+    query: str,
+    answer: str,
+    namespace: Optional[str] = None,
+) -> None:
+    """
+    Generate a query embedding and save the answer in Redis.
+    """
+
+    if (
+        not _is_cache_enabled()
+        or not query
+        or not query.strip()
+        or not answer
+        or not answer.strip()
+    ):
         return
 
     try:
+
         from app.services.retrieval.embedding import embed_query
 
+        clean_query = query.strip()
+
         client = _get_client()
-        embedding = embed_query(query)
+
+        embedding = embed_query(clean_query)
+
+        if not embedding:
+            logger.warning(
+                "Could not generate embedding for cache entry."
+            )
+
+            return
+
+        ttl = _get_cache_ttl()
 
         entry = {
-            "query": query,
+            "query": clean_query,
             "answer": answer,
             "embedding": embedding,
         }
 
-        key = (
-            f"{KEY_PREFIX}"
-            f"{hashlib.md5(query.encode()).hexdigest()}"
-        )
+        query_hash = hashlib.sha256(
+            clean_query.encode("utf-8")
+        ).hexdigest()
+
+        key_prefix = _get_namespace_prefix(namespace)
+
+        key = f"{key_prefix}{query_hash}"
 
         client.set(
             key,
             json.dumps(entry),
-            ex=CACHE_TTL
+            ex=ttl,
         )
 
-        logger.info("Cached answer for: %s", query[:60])
+        logger.info(
+            "Semantic cache saved | query=%s",
+            clean_query[:60],
+        )
 
-    except Exception as e:
-        logger.warning(
-            "Semantic cache set failed (non-fatal): %s",
-            e
+    except Exception:
+
+        logger.exception(
+            "Semantic cache save failed."
         )

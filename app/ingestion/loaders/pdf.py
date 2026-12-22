@@ -162,3 +162,107 @@ def parse_pdf(file_path: str) -> str:
     except Exception:
         logger.exception("PDF extraction failed: %s", file_path)
         raise
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# import logging
+# from pathlib import Path
+# from typing import List
+
+# from pypdf import PdfReader
+
+# logger = logging.getLogger(__name__)
+
+# # Process PDFs in batches to keep logging and memory usage predictable.
+# MAX_PAGES_PER_BATCH = 50
+
+
+# def parse_pdf(file_path: str) -> str:
+#     """
+#     Extract text from a PDF using pypdf.
+
+#     Processes pages in batches without any Google Cloud Document AI dependency.
+#     """
+#     path = Path(file_path)
+#     if not path.exists():
+#         raise FileNotFoundError(f"PDF file not found: {file_path}")
+#     if not path.is_file():
+#         raise ValueError(f"Expected a file path, got directory or non-file: {file_path}")
+
+#     try:
+#         reader = PdfReader(str(path))
+#         total_pages = len(reader.pages)
+
+#         logger.info(
+#             "Starting PDF extraction: %s | Pages: %d",
+#             path,
+#             total_pages,
+#         )
+
+#         if total_pages == 0:
+#             logger.warning("PDF has 0 pages: %s", path)
+#             return ""
+
+#         full_text: List[str] = []
+
+#         for start in range(0, total_pages, MAX_PAGES_PER_BATCH):
+#             end = min(start + MAX_PAGES_PER_BATCH, total_pages)
+#             batch_text: List[str] = []
+
+#             for page_num in range(start, end):
+#                 page = reader.pages[page_num]
+#                 try:
+#                     page_text = page.extract_text()
+#                 except Exception:
+#                     logger.warning(
+#                         "Failed to extract text from page %d in %s; skipping page.",
+#                         page_num + 1,
+#                         path,
+#                         exc_info=True,
+#                     )
+#                     continue
+
+#                 if page_text and page_text.strip():
+#                     batch_text.append(page_text.strip())
+
+#             full_text.extend(batch_text)
+
+#             logger.info(
+#                 "Extracted pages %d to %d from %s",
+#                 start + 1,
+#                 end,
+#                 path,
+#             )
+
+#         extracted_text = "\n\n".join(full_text)
+
+#         if not extracted_text.strip():
+#             logger.warning(
+#                 "No extractable text found in PDF: %s. "
+#                 "The PDF may contain scanned images and require OCR.",
+#                 path,
+#             )
+#         else:
+#             logger.info(
+#                 "Successfully extracted %d characters from %s",
+#                 len(extracted_text),
+#                 path,
+#             )
+
+#         return extracted_text
+
+#     except Exception:
+#         logger.exception("PDF extraction failed: %s", path)
+#         raise

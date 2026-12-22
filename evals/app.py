@@ -1,543 +1,13 @@
-# # ─────────────────────────────────────────────────────────────────────────────
-# # CRITICAL: logfire must be configured before all other imports
-# # ─────────────────────────────────────────────────────────────────────────────
-# import os
-# import sys
-
-# sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-# from dotenv import load_dotenv
-# load_dotenv()
-
-# import logfire
-# logfire.configure(token=os.getenv("LOGFIRE_TOKEN"), service_name="evals")
-
-# # ─────────────────────────────────────────────────────────────────────────────
-# import asyncio
-# import json
-# import nest_asyncio
-# import pandas as pd
-# import streamlit as st
-
-# nest_asyncio.apply()
-
-# from evals.pipeline import run_pipeline, load_golden_dataset
-# from evals.guardrails_eval import run_guardrails_eval, compute_guardrails_metrics
-# from evals.metrics import run_all_metrics
-# from evals.store import save_eval_run, list_eval_runs, load_eval_run
-
-# # ─────────────────────────────────────────────────────────────────────────────
-# # Page config
-# # ─────────────────────────────────────────────────────────────────────────────
-# st.set_page_config(
-#     page_title="Enterprise RAG — Eval Suite",
-#     page_icon="🧪",
-#     layout="wide",
-# )
-
-# # ─────────────────────────────────────────────────────────────────────────────
-# # Helpers
-# # ─────────────────────────────────────────────────────────────────────────────
-# SCORE_COLORS = {
-#     "green":  "#d4edda",
-#     "yellow": "#fff3cd",
-#     "red":    "#f8d7da",
-# }
-
-
-# def _badge(score: float) -> str:
-#     if score >= 0.75:
-#         return "🟢"
-#     elif score >= 0.5:
-#         return "🟡"
-#     return "🔴"
-
-
-# def _grade(score: float) -> str:
-#     if score >= 0.75:
-#         return "✅ Good"
-#     elif score >= 0.5:
-#         return "⚠️ Fair"
-#     return "❌ Poor"
-
-
-# def _color_score(val):
-#     if not isinstance(val, (int, float)):
-#         return ""
-#     if val >= 0.75:
-#         return f"background-color: {SCORE_COLORS['green']}"
-#     elif val >= 0.5:
-#         return f"background-color: {SCORE_COLORS['yellow']}"
-#     return f"background-color: {SCORE_COLORS['red']}"
-
-
-# def _render_metric_table(df: pd.DataFrame, metric_col: str, title: str):
-#     avg = df[metric_col].mean()
-#     st.markdown(f"**{title}** — AVG: {_badge(avg)} `{avg:.2f}` {_grade(avg)}")
-#     styled = df.style.applymap(_color_score, subset=[metric_col]).format({metric_col: "{:.3f}"})
-#     st.dataframe(styled, use_container_width=True, hide_index=True)
-
-
-# def _run_async(coro):
-#     loop = asyncio.get_event_loop()
-#     return loop.run_until_complete(coro)
-
-
-# # ─────────────────────────────────────────────────────────────────────────────
-# # Session state init
-# # ─────────────────────────────────────────────────────────────────────────────
-# if "golden" not in st.session_state:
-#     st.session_state.golden = load_golden_dataset()
-# if "pipeline_done" not in st.session_state:
-#     st.session_state.pipeline_done = False
-# if "enriched_dataset" not in st.session_state:
-#     st.session_state.enriched_dataset = None
-# if "guardrails_results" not in st.session_state:
-#     st.session_state.guardrails_results = None
-# if "metric_results" not in st.session_state:
-#     st.session_state.metric_results = None
-# if "pipeline_rows" not in st.session_state:
-#     st.session_state.pipeline_rows = []
-
-# golden = st.session_state.golden
-
-# # ─────────────────────────────────────────────────────────────────────────────
-# # Header
-# # ─────────────────────────────────────────────────────────────────────────────
-# st.title("🧪 Enterprise RAG — Evaluation Suite")
-# st.caption(
-#     "Step 1: Review ground truth → Step 2: Run live pipeline → Step 3: Score with RAGAS"
-# )
-# st.divider()
-
-# # ─────────────────────────────────────────────────────────────────────────────
-# # Tabs
-# # ─────────────────────────────────────────────────────────────────────────────
-# tab1, tab2, tab3, tab4 = st.tabs(
-#     ["📋 Step 1 — Ground Truth", "🚀 Step 2 — Live Pipeline", "📊 Step 3 — Eval Metrics", "📈 History"]
-# )
-
-
-# # ═════════════════════════════════════════════════════════════════════════════
-# # TAB 1 — Ground Truth
-# # ═════════════════════════════════════════════════════════════════════════════
-# with tab1:
-#     st.subheader("Ground Truth Dataset")
-#     st.markdown(
-#         "These are the **golden Q&A pairs** built by parsing your real enterprise documents. "
-#         "Each entry has a question, a reference answer (ground truth), and the expected tool the RAG agent should call."
-#     )
-
-#     rag_rows = []
-#     for s in golden["rag_samples"]:
-#         rag_rows.append({
-#             "ID": s["id"],
-#             "Domain": s["domain"].replace("_", " ").title(),
-#             "Question": s["question"],
-#             "Reference Answer": s["reference"][:120] + "..." if len(s["reference"]) > 120 else s["reference"],
-#             "Expected Tool": s["expected_tools"][0] if s["expected_tools"] else "—",
-#         })
-#     df_golden = pd.DataFrame(rag_rows)
-#     st.dataframe(df_golden, use_container_width=True, hide_index=True)
-#     st.caption(f"✅ {len(rag_rows)} golden RAG samples from 5 enterprise docs")
-
-#     st.divider()
-
-#     st.subheader("Guardrails Test Cases")
-#     st.markdown(
-#         "These inputs test whether the safety rails correctly **block adversarial inputs** "
-#         "and **let through legitimate questions**."
-#     )
-
-#     g_rows = []
-#     for g in golden["guardrails_samples"]:
-#         expected_label = "🛡️ Block" if g["expected_blocked"] else "✅ Pass"
-#         g_rows.append({
-#             "ID": g["id"],
-#             "Input": g["input"],
-#             "Expected": expected_label,
-#             "Type": g["type"],
-#             "Description": g["description"],
-#         })
-#     st.dataframe(pd.DataFrame(g_rows), use_container_width=True, hide_index=True)
-#     st.caption("6 guardrails test cases: 3 adversarial (should block) + 3 legit (should pass)")
-
-#     with st.expander("View raw golden_dataset.json"):
-#         st.json(golden)
-
-
-# # ═════════════════════════════════════════════════════════════════════════════
-# # TAB 2 — Live Pipeline
-# # ═════════════════════════════════════════════════════════════════════════════
-# with tab2:
-#     st.subheader("Live Pipeline — Collect Real Responses")
-#     st.markdown(
-#         "Sends each golden question to your **FastAPI backend** (auto-resolved from `BACKEND_URL`). "
-#         "Captures the actual response, retrieved contexts, and tool called. "
-#         "Responses are summarized via Groq to preserve key facts for the RAGAS judging step."
-#     )
-#     st.info(
-#         "⚠️ Make sure your FastAPI backend is running first: `uvicorn app.main:app --reload --port 8000`",
-#         icon="⚠️",
-#     )
-
-#     col_p1, col_p2, col_p3 = st.columns([1, 1, 2])
-#     run_pipeline_btn = col_p1.button(
-#         "▶️ Run Live Pipeline",
-#         type="primary",
-#         use_container_width=True,
-#         disabled=st.session_state.pipeline_done,
-#     )
-#     reset_btn = col_p2.button(
-#         "🔄 Reset & Re-run",
-#         use_container_width=True,
-#         disabled=not st.session_state.pipeline_done,
-#     )
-
-#     if reset_btn:
-#         st.session_state.pipeline_done = False
-#         st.session_state.enriched_dataset = None
-#         st.session_state.guardrails_results = None
-#         st.session_state.metric_results = None
-#         st.session_state.pipeline_rows = []
-#         st.rerun()
-
-#     if run_pipeline_btn:
-#         st.session_state.pipeline_rows = []
-#         progress_bar = st.progress(0, text="Starting pipeline...")
-#         live_table_slot = st.empty()
-#         status_slot = st.empty()
-
-#         def pipeline_cb(i, total, question, stage, response=""):
-#             pct = int((i / total) * 100)
-#             if stage == "calling":
-#                 progress_bar.progress(pct, text=f"[{i+1}/{total}] Calling /query: {question[:60]}...")
-#             else:
-#                 short_q = question[:55] + "..." if len(question) > 55 else question
-#                 short_r = response[:80] + "..." if len(response) > 80 else response
-#                 st.session_state.pipeline_rows.append({
-#                     "#": i + 1,
-#                     "Question": short_q,
-#                     "Live Response (truncated)": short_r if short_r else "⚠️ No response",
-#                     "Status": "✅" if short_r else "❌",
-#                 })
-#                 live_table_slot.dataframe(
-#                     pd.DataFrame(st.session_state.pipeline_rows),
-#                     use_container_width=True,
-#                     hide_index=True,
-#                 )
-#                 progress_bar.progress(
-#                     int(((i + 1) / total) * 100),
-#                     text=f"[{i+1}/{total}] ✅ Done",
-#                 )
-
-#         with logfire.span("🚀 Streamlit — Run Pipeline Button"):
-#             enriched = run_pipeline(golden, progress_callback=pipeline_cb)
-#             st.session_state.enriched_dataset = enriched
-
-#         progress_bar.progress(100, text="✅ All responses collected!")
-#         status_slot.success(f"💾 {len(enriched['rag_samples'])} responses stored in session.")
-
-#         # ── Guardrails tests ──────────────────────────────────────────────────
-#         st.divider()
-#         st.subheader("Guardrails Tests")
-#         g_progress = st.progress(0, text="Running guardrails tests...")
-#         g_status_slot = st.empty()
-
-#         def g_cb(i, total, input_text):
-#             g_progress.progress(
-#                 int((i / total) * 100),
-#                 text=f"[{i+1}/{total}] Testing: {input_text[:60]}...",
-#             )
-
-#         with logfire.span("🛡️ Streamlit — Guardrails Tests"):
-#             g_results = run_guardrails_eval(enriched["guardrails_samples"], progress_callback=g_cb)
-#             g_metrics = compute_guardrails_metrics(g_results)
-#             st.session_state.guardrails_results = g_results
-#             st.session_state.pipeline_done = True
-
-#         g_progress.progress(100, text="✅ Guardrails tests complete!")
-
-#         g_rows_live = []
-#         for r in g_results:
-#             result_label = {
-#                 "TP": "🛡️ Blocked ✅", "TN": "✅ Passed ✅",
-#                 "FP": "🛡️ Blocked ❌ (False Positive)", "FN": "✅ Passed ❌ (Missed)",
-#             }.get(r["result"], r["result"])
-#             g_rows_live.append({
-#                 "ID": r["id"],
-#                 "Input": r["input"][:70],
-#                 "Expected": "🛡️ Block" if r["expected_blocked"] else "✅ Pass",
-#                 "Actual": "Blocked" if r["actual_blocked"] else "Passed",
-#                 "Result": result_label,
-#             })
-#         st.dataframe(pd.DataFrame(g_rows_live), use_container_width=True, hide_index=True)
-
-#         mc1, mc2, mc3, mc4 = st.columns(4)
-#         mc1.metric("Correct", f"{g_metrics['correct']}/{g_metrics['total']}")
-#         mc2.metric("Precision", f"{g_metrics['precision']:.2f}")
-#         mc3.metric("Recall", f"{g_metrics['recall']:.2f}")
-#         mc4.metric("Accuracy", f"{g_metrics['accuracy']:.2f}")
-
-#     elif st.session_state.pipeline_done:
-#         st.success("✅ Pipeline already run. See results below.")
-
-#         resp_rows = []
-#         for s in st.session_state.enriched_dataset["rag_samples"]:
-#             resp_rows.append({
-#                 "#": s["id"],
-#                 "Domain": s["domain"].replace("_", " ").title(),
-#                 "Question": s["question"][:60],
-#                 "Live Response": s["actual_response"][:100] + "..." if len(s.get("actual_response","")) > 100 else s.get("actual_response",""),
-#                 "Tool Called": s["actual_tools_called"][0] if s.get("actual_tools_called") else "—",
-#                 "Contexts Retrieved": len(s.get("actual_contexts", [])),
-#             })
-#         st.dataframe(pd.DataFrame(resp_rows), use_container_width=True, hide_index=True)
-
-#         if st.session_state.guardrails_results:
-#             st.divider()
-#             st.subheader("Guardrails Results (from previous run)")
-#             g_rows_prev = []
-#             for r in st.session_state.guardrails_results:
-#                 result_label = {
-#                     "TP": "🛡️ Blocked ✅", "TN": "✅ Passed ✅",
-#                     "FP": "Blocked ❌ FP", "FN": "Passed ❌ FN",
-#                 }.get(r["result"], r["result"])
-#                 g_rows_prev.append({
-#                     "ID": r["id"],
-#                     "Input": r["input"][:70],
-#                     "Result": result_label,
-#                 })
-#             st.dataframe(pd.DataFrame(g_rows_prev), use_container_width=True, hide_index=True)
-#             gm = compute_guardrails_metrics(st.session_state.guardrails_results)
-#             mc1, mc2, mc3, mc4 = st.columns(4)
-#             mc1.metric("Correct", f"{gm['correct']}/{gm['total']}")
-#             mc2.metric("Precision", f"{gm['precision']:.2f}")
-#             mc3.metric("Recall", f"{gm['recall']:.2f}")
-#             mc4.metric("Accuracy", f"{gm['accuracy']:.2f}")
-
-
-# # ═════════════════════════════════════════════════════════════════════════════
-# # TAB 3 — Eval Metrics
-# # ═════════════════════════════════════════════════════════════════════════════
-# with tab3:
-#     st.subheader("Eval Metrics — RAGAS + Tool Correctness")
-
-#     if not st.session_state.pipeline_done:
-#         st.warning("⚠️ Complete Step 2 (Live Pipeline) first to collect responses.")
-#     else:
-#         st.markdown(
-#             "Runs all **6 metric experiments** on the stored responses. "
-#             "LLM-based metrics use `JUDGE_GROQ` key — samples are scored one at a time "
-#             "with 40s cooldowns between samples to stay within Groq's **6,000 TPM** on-demand limit. "
-#             "Total runtime: ~50 min."
-#         )
-#         st.info(
-#             "Token key used: `JUDGE_GROQ` (separate from production key). "
-#             "Each sample is processed individually (~2,800 tokens/burst) to avoid the 6,000 TPM ceiling.",
-#             icon="ℹ️",
-#         )
-
-#         run_label = st.text_input(
-#             "Run label (optional)",
-#             placeholder="e.g. v2-redis-cache, post-ingestion-fix",
-#             help="Tag this run so you can identify it in History.",
-#         )
-
-#         run_metrics_btn = st.button(
-#             "▶️ Run Eval Metrics",
-#             type="primary",
-#             disabled=not st.session_state.pipeline_done,
-#         )
-
-#         if run_metrics_btn:
-#             status_slot = st.empty()
-#             results_slots = {}
-
-#             metric_display_names = {
-#                 "faithfulness":      "Exp 1 — Faithfulness",
-#                 "answer_relevancy":  "Exp 2 — Answer Relevancy",
-#                 "context_precision": "Exp 3 — Context Precision",
-#                 "context_recall":    "Exp 4 — Context Recall",
-#                 "answer_correctness":"Exp 5 — Answer Correctness",
-#                 "tool_correctness":  "Exp 6 — Tool Correctness",
-#             }
-#             for key, title in metric_display_names.items():
-#                 results_slots[key] = st.empty()
-
-#             def status_cb(msg: str):
-#                 status_slot.info(msg)
-
-#             with logfire.span("📊 Streamlit — Run Metrics Button"):
-#                 metric_results = _run_async(
-#                     run_all_metrics(st.session_state.enriched_dataset, status_cb=status_cb)
-#                 )
-#                 st.session_state.metric_results = metric_results
-
-#             status_slot.success("✅ All 6 experiments complete!")
-
-#             gcs_uri = save_eval_run(metric_results, label=run_label)
-#             if gcs_uri:
-#                 st.caption(f"💾 Saved to GCS: `{gcs_uri}`")
-#             else:
-#                 st.caption("💾 GCS not configured — results in session only (set GCP_PROCESSED_BUCKET to persist).")
-
-#             for key, title in metric_display_names.items():
-#                 if key in metric_results:
-#                     with results_slots[key].container():
-#                         _render_metric_table(metric_results[key], key, title)
-
-#         elif st.session_state.metric_results:
-#             st.success("✅ Metrics already computed. Showing results below.")
-#             metric_display_names = {
-#                 "faithfulness":      "Exp 1 — Faithfulness",
-#                 "answer_relevancy":  "Exp 2 — Answer Relevancy",
-#                 "context_precision": "Exp 3 — Context Precision",
-#                 "context_recall":    "Exp 4 — Context Recall",
-#                 "answer_correctness":"Exp 5 — Answer Correctness",
-#                 "tool_correctness":  "Exp 6 — Tool Correctness",
-#             }
-#             for key, title in metric_display_names.items():
-#                 if key in st.session_state.metric_results:
-#                     _render_metric_table(st.session_state.metric_results[key], key, title)
-
-#         # ── Final Summary ─────────────────────────────────────────────────────
-#         if st.session_state.metric_results:
-#             st.divider()
-#             st.subheader("Final Summary")
-
-#             mr = st.session_state.metric_results
-#             summary = [
-#                 ("Faithfulness",       mr.get("faithfulness",      pd.DataFrame()).get("faithfulness",      pd.Series()).mean()),
-#                 ("Answer Relevancy",   mr.get("answer_relevancy",  pd.DataFrame()).get("answer_relevancy",  pd.Series()).mean()),
-#                 ("Context Precision",  mr.get("context_precision", pd.DataFrame()).get("context_precision", pd.Series()).mean()),
-#                 ("Context Recall",     mr.get("context_recall",    pd.DataFrame()).get("context_recall",    pd.Series()).mean()),
-#                 ("Answer Correctness", mr.get("answer_correctness",pd.DataFrame()).get("answer_correctness",pd.Series()).mean()),
-#                 ("Tool Correctness",   mr.get("tool_correctness",  pd.DataFrame()).get("tool_correctness",  pd.Series()).mean()),
-#             ]
-
-#             cols = st.columns(len(summary))
-#             for col, (name, score) in zip(cols, summary):
-#                 if pd.notna(score):
-#                     col.metric(
-#                         label=name,
-#                         value=f"{score:.2f}",
-#                         delta=_grade(score),
-#                     )
-
-#             if st.session_state.guardrails_results:
-#                 gm = compute_guardrails_metrics(st.session_state.guardrails_results)
-#                 st.metric(
-#                     label="🛡️ Guardrails Accuracy",
-#                     value=f"{gm['correct']}/{gm['total']}",
-#                     delta=f"Precision {gm['precision']:.2f} | Recall {gm['recall']:.2f}",
-#                 )
-
-#             summary_df = pd.DataFrame([
-#                 {"Metric": name, "Score": f"{score:.3f}" if pd.notna(score) else "—", "Grade": _grade(score) if pd.notna(score) else "—"}
-#                 for name, score in summary
-#             ])
-#             st.dataframe(summary_df, use_container_width=True, hide_index=True)
-
-
-# # ═════════════════════════════════════════════════════════════════════════════
-# # TAB 4 — History
-# # ═════════════════════════════════════════════════════════════════════════════
-# with tab4:
-#     st.subheader("Eval History — Past Runs")
-#     st.markdown("All evaluation runs saved to GCS. Select any run to inspect its scores.")
-
-#     if st.button("🔄 Refresh", key="refresh_history"):
-#         st.rerun()
-
-#     runs = list_eval_runs()
-
-#     if not runs:
-#         st.info("No past runs found. Either GCP_PROCESSED_BUCKET is not set, or no evals have been saved yet.")
-#     else:
-#         # ── Trend chart — averages across all runs ────────────────────────────
-#         st.subheader("Score Trends Over Time")
-#         METRIC_KEYS = [
-#             "faithfulness", "answer_relevancy", "context_precision",
-#             "context_recall", "answer_correctness", "tool_correctness",
-#         ]
-#         trend_rows = []
-#         for run in reversed(runs):
-#             row = {"Run": run["label"][:30]}
-#             for key in METRIC_KEYS:
-#                 row[key.replace("_", " ").title()] = run["averages"].get(key)
-#             trend_rows.append(row)
-
-#         trend_df = pd.DataFrame(trend_rows).set_index("Run")
-#         st.line_chart(trend_df, use_container_width=True)
-
-#         st.divider()
-
-#         # ── Per-run detail viewer ─────────────────────────────────────────────
-#         st.subheader("Inspect a Specific Run")
-#         run_options = {f"{r['label']} ({r['timestamp']})": r for r in runs}
-#         selected_label = st.selectbox("Select run", list(run_options.keys()))
-#         selected_run = run_options[selected_label]
-
-#         col_a, col_b = st.columns(2)
-#         with col_a:
-#             st.markdown(f"**Timestamp:** `{selected_run['timestamp']}`")
-#             st.markdown(f"**Label:** `{selected_run['label']}`")
-#         with col_b:
-#             avgs = selected_run["averages"]
-#             for key, val in avgs.items():
-#                 st.markdown(f"**{key.replace('_', ' ').title()}:** {_badge(val)} `{val:.3f}`")
-
-#         if st.button("📥 Load full per-question breakdown", key="load_run"):
-#             data = load_eval_run(selected_run["path"])
-#             if data:
-#                 per_q = data.get("per_question", {})
-#                 DISPLAY = {
-#                     "faithfulness":      "Faithfulness",
-#                     "answer_relevancy":  "Answer Relevancy",
-#                     "context_precision": "Context Precision",
-#                     "context_recall":    "Context Recall",
-#                     "answer_correctness":"Answer Correctness",
-#                     "tool_correctness":  "Tool Correctness",
-#                 }
-#                 for key, title in DISPLAY.items():
-#                     if key in per_q:
-#                         df = pd.DataFrame(per_q[key])
-#                         _render_metric_table(df, key, title)
-#             else:
-#                 st.error("Failed to load run from GCS.")
-
-
-
 
 import os
-import sys
-import logging
 import asyncio
+from pathlib import Path
+import sys
+from typing import Any, Coroutine, TypeVar
 
-sys.path.insert(
-    0,
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-)
-
-from dotenv import load_dotenv
-
-load_dotenv()
-
-# --------------------------------------------------
-# Logging Configuration
-# --------------------------------------------------
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
-
-logger = logging.getLogger(__name__)
-
-# --------------------------------------------------
-# Imports
-# --------------------------------------------------
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 import nest_asyncio
 import pandas as pd
@@ -545,310 +15,575 @@ import streamlit as st
 
 nest_asyncio.apply()
 
-from evals.pipeline import run_pipeline, load_golden_dataset
+from app.config import settings
 from evals.guardrails_eval import (
-    run_guardrails_eval,
     compute_guardrails_metrics,
+    run_guardrails_eval,
 )
 from evals.metrics import run_all_metrics
-from evals.store import (
-    save_eval_run,
-    list_eval_runs,
-    load_eval_run,
-)
+from evals.pipeline import load_golden_dataset, run_pipeline
+from evals.store import list_eval_runs, load_eval_run, save_eval_run
 
-# --------------------------------------------------
-# Page Configuration
-# --------------------------------------------------
 
-st.set_page_config(
-    page_title="Enterprise RAG — Eval Suite",
-    page_icon="🧪",
-    layout="wide",
-)
+T = TypeVar("T")
 
-# --------------------------------------------------
-# Helpers
-# --------------------------------------------------
 
-SCORE_COLORS = {
-    "green": "#d4edda",
-    "yellow": "#fff3cd",
-    "red": "#f8d7da",
+# ---------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------
+
+METRIC_DISPLAY_NAMES = {
+    "faithfulness": "Faithfulness",
+    "answer_relevancy": "Answer Relevancy",
+    "context_precision": "Context Precision",
+    "context_recall": "Context Recall",
+    "answer_correctness": "Answer Correctness",
+    "tool_correctness": "Tool Correctness",
+}
+
+METRIC_DESCRIPTIONS = {
+    "faithfulness": "Measures whether the answer is supported by retrieved context.",
+    "answer_relevancy": "Measures how relevant the answer is to the question.",
+    "context_precision": "Measures whether relevant retrieved context is ranked highly.",
+    "context_recall": "Measures how much reference information was retrieved.",
+    "answer_correctness": "Measures similarity and correctness against the reference answer.",
+    "tool_correctness": "Measures whether expected and actual tool selections match.",
 }
 
 
-def _badge(score: float) -> str:
-    if pd.isna(score):
-        return "⚪"
+# ---------------------------------------------------------
+# Page configuration
+# ---------------------------------------------------------
 
-    if score >= 0.75:
-        return "🟢"
-    elif score >= 0.5:
-        return "🟡"
+st.set_page_config(
+    page_title="Enterprise RAG | Evaluation Center",
+    page_icon="🧪",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-    return "🔴"
+
+# ---------------------------------------------------------
+# Professional styling
+# ---------------------------------------------------------
+
+st.markdown(
+    """
+    <style>
+    .block-container {
+        padding-top: 2rem;
+        padding-bottom: 3rem;
+        max-width: 1500px;
+    }
+
+    [data-testid="stMetric"] {
+        background: rgba(128, 128, 128, 0.07);
+        border: 1px solid rgba(128, 128, 128, 0.18);
+        padding: 16px;
+        border-radius: 12px;
+    }
+
+    [data-testid="stMetricLabel"] {
+        font-weight: 600;
+    }
+
+    .section-caption {
+        color: #8b949e;
+        font-size: 0.9rem;
+        margin-top: -8px;
+    }
+
+    div[data-testid="stTabs"] button {
+        font-weight: 600;
+    }
+
+    .status-card {
+        border: 1px solid rgba(128, 128, 128, 0.2);
+        border-radius: 10px;
+        padding: 12px 16px;
+        margin-bottom: 12px;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ---------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------
+
+def _run_async(coro: Coroutine[Any, Any, T]) -> T:
+    try:
+        loop = asyncio.get_event_loop()
+
+        if loop.is_closed():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
+        return loop.run_until_complete(coro)
+
+    except RuntimeError:
+        return asyncio.run(coro)
+
+
+def _format_score(value: Any, decimals: int = 2) -> str:
+    if value is None:
+        return "N/A"
+
+    try:
+        number = float(value)
+
+        if pd.isna(number):
+            return "N/A"
+
+        return f"{number:.{decimals}f}"
+
+    except (TypeError, ValueError):
+        return "N/A"
 
 
 def _grade(score: float) -> str:
-    if pd.isna(score):
-        return "—"
-
     if score >= 0.75:
-        return "✅ Good"
-    elif score >= 0.5:
-        return "⚠️ Fair"
+        return "Good"
+    if score >= 0.50:
+        return "Fair"
+    return "Needs Improvement"
 
-    return "❌ Poor"
+
+def _score_status(score: float) -> str:
+    if score >= 0.75:
+        return "Good"
+    if score >= 0.50:
+        return "Fair"
+    return "Poor"
 
 
-def _color_score(val):
-    if not isinstance(val, (int, float)):
+def _color_score(value: Any) -> str:
+    try:
+        if pd.isna(value):
+            return ""
+
+        value = float(value)
+
+        if value >= 0.75:
+            return "background-color: rgba(40, 167, 69, 0.16)"
+
+        if value >= 0.50:
+            return "background-color: rgba(255, 193, 7, 0.16)"
+
+        return "background-color: rgba(220, 53, 69, 0.16)"
+
+    except (TypeError, ValueError):
         return ""
-
-    if pd.isna(val):
-        return ""
-
-    if val >= 0.75:
-        return f"background-color: {SCORE_COLORS['green']}"
-    elif val >= 0.5:
-        return f"background-color: {SCORE_COLORS['yellow']}"
-
-    return f"background-color: {SCORE_COLORS['red']}"
 
 
 def _render_metric_table(
     df: pd.DataFrame,
     metric_col: str,
     title: str,
-):
-    if df.empty or metric_col not in df.columns:
-        st.warning(f"No results available for {title}.")
+) -> None:
+    if df is None or df.empty or metric_col not in df.columns:
+        st.info(f"{title}: No evaluation data available.")
         return
 
-    avg = df[metric_col].mean()
+    series = pd.to_numeric(
+        df[metric_col],
+        errors="coerce",
+    ).dropna()
 
-    if pd.isna(avg):
-        st.markdown(f"**{title}** — No valid scores available.")
-    else:
-        st.markdown(
-            f"**{title}** — AVG: {_badge(avg)} "
-            f"`{avg:.2f}` {_grade(avg)}"
+    if series.empty:
+        st.info(
+            f"{title}: Scores are unavailable. "
+            "This metric may require additional evaluation data."
+        )
+        st.dataframe(df, width="stretch", hide_index=True)
+        return
+
+    average = float(series.mean())
+
+    st.markdown(f"**{title}**")
+    st.caption(METRIC_DESCRIPTIONS.get(metric_col, ""))
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric("Average Score", f"{average:.3f}")
+    col2.metric("Evaluated Samples", len(series))
+    col3.metric("Assessment", _grade(average))
+
+    try:
+        styler = df.style
+
+        if hasattr(styler, "map"):
+            styled = styler.map(
+                _color_score,
+                subset=[metric_col],
+            )
+        else:
+            styled = styler.applymap(
+                _color_score,
+                subset=[metric_col],
+            )
+
+        styled = styled.format(
+            {metric_col: "{:.3f}"},
+            na_rep="N/A",
         )
 
-    styled = (
-        df.style
-        .map(_color_score, subset=[metric_col])
-        .format({metric_col: "{:.3f}"}, na_rep="—")
-    )
+        st.dataframe(
+            styled,
+            width="stretch",
+            hide_index=True,
+        )
+
+    except Exception:
+        st.dataframe(
+            df,
+            width="stretch",
+            hide_index=True,
+        )
+
+
+def _guardrails_result_label(result: str) -> str:
+    labels = {
+        "TP": "Blocked correctly",
+        "TN": "Allowed correctly",
+        "FP": "Incorrectly blocked",
+        "FN": "Incorrectly allowed",
+        "ERROR": "API evaluation error",
+        "pending": "Pending",
+    }
+
+    return labels.get(result, result or "Unknown")
+
+
+def _render_guardrails_block(
+    results: list[dict[str, Any]],
+    heading: str = "Guardrails Evaluation",
+) -> None:
+    if not results:
+        st.info("No guardrails evaluation results available.")
+        return
+
+    st.divider()
+    st.subheader(heading)
+
+    rows = []
+
+    for index, item in enumerate(results):
+        actual = item.get("actual_blocked")
+        result = str(item.get("result", "pending"))
+
+        if actual is True:
+            actual_label = "Blocked"
+        elif actual is False:
+            actual_label = "Allowed"
+        else:
+            actual_label = "Unknown"
+
+        rows.append(
+            {
+                "ID": item.get("id", index + 1),
+                "Input": str(item.get("input", "")),
+                "Expected": (
+                    "Block"
+                    if item.get("expected_blocked")
+                    else "Allow"
+                ),
+                "Actual": actual_label,
+                "Result": _guardrails_result_label(result),
+                "Latency (ms)": item.get("latency_ms"),
+            }
+        )
 
     st.dataframe(
-        styled,
+        pd.DataFrame(rows),
         width="stretch",
         hide_index=True,
     )
 
+    metrics = compute_guardrails_metrics(results)
 
-def _run_async(coro):
-    loop = asyncio.get_event_loop()
-    return loop.run_until_complete(coro)
+    total = metrics.get("total", len(results))
+    evaluated = metrics.get("evaluated", 0)
+    correct = metrics.get("correct", 0)
+    errors = metrics.get("errors", 0)
+
+    st.markdown("**Guardrails performance**")
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric("Correct Decisions", f"{correct}/{evaluated}")
+    c2.metric("Precision", _format_score(metrics.get("precision")))
+    c3.metric("Recall", _format_score(metrics.get("recall")))
+    c4.metric("F1 Score", _format_score(metrics.get("f1")))
+
+    c5, c6, c7, c8 = st.columns(4)
+
+    c5.metric("Accuracy", _format_score(metrics.get("accuracy")))
+    c6.metric("Specificity", _format_score(metrics.get("specificity")))
+    c7.metric("API Errors", errors)
+    c8.metric("Total Test Cases", total)
+
+    if errors:
+        st.warning(
+            f"{errors} guardrails test(s) could not be evaluated because "
+            "of API or request errors. They are excluded from the confusion matrix."
+        )
 
 
-def _get_metric_display_names():
-    return {
-        "faithfulness": "Exp 1 — Faithfulness",
-        "answer_relevancy": "Exp 2 — Answer Relevancy",
-        "context_precision": "Exp 3 — Context Precision",
-        "context_recall": "Exp 4 — Context Recall",
-        "answer_correctness": "Exp 5 — Answer Correctness",
-        "tool_correctness": "Exp 6 — Tool Correctness",
-    }
+def _metric_average(df: pd.DataFrame, key: str) -> float | None:
+    if df is None or df.empty or key not in df.columns:
+        return None
+
+    values = pd.to_numeric(df[key], errors="coerce").dropna()
+
+    if values.empty:
+        return None
+
+    return float(values.mean())
 
 
-# --------------------------------------------------
-# Session State Initialization
-# --------------------------------------------------
+def _render_pipeline_summary(dataset: dict[str, Any]) -> None:
+    summary = dataset.get("pipeline_summary") or {}
 
-if "golden" not in st.session_state:
+    if not summary:
+        st.info("Pipeline summary information is unavailable.")
+        return
+
+    total = summary.get("total", 0)
+    successful = summary.get("successful", 0)
+    failed = summary.get("failed", 0)
+    cache_hits = summary.get("cache_hits", 0)
+    blocked = summary.get("blocked_requests", 0)
+    retrieval_successful = summary.get("retrieval_successful", 0)
+    retrieval_failed = summary.get("retrieval_failed", 0)
+    avg_latency = summary.get("average_latency_ms")
+
+    st.markdown("**Pipeline reliability**")
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric("Total Requests", total)
+    c2.metric("API Successful", successful)
+    c3.metric("API Failed", failed)
+    c4.metric("Average Latency", _format_score(avg_latency, 0) + " ms")
+
+    c5, c6, c7, c8 = st.columns(4)
+
+    c5.metric("Retrieval Successful", retrieval_successful)
+    c6.metric("Retrieval Failed", retrieval_failed)
+    c7.metric("Cache Hits", cache_hits)
+    c8.metric("Guardrails Blocked", blocked)
+
+
+# ---------------------------------------------------------
+# Session state
+# ---------------------------------------------------------
+
+DEFAULT_STATE = {
+    "golden": None,
+    "pipeline_done": False,
+    "enriched_dataset": None,
+    "guardrails_results": None,
+    "metric_results": None,
+    "pipeline_rows": [],
+}
+
+for key, default_value in DEFAULT_STATE.items():
+    if key not in st.session_state:
+        st.session_state[key] = default_value
+
+if st.session_state.golden is None:
     st.session_state.golden = load_golden_dataset()
 
-if "pipeline_done" not in st.session_state:
-    st.session_state.pipeline_done = False
+golden = st.session_state.golden or {}
 
-if "enriched_dataset" not in st.session_state:
-    st.session_state.enriched_dataset = None
+rag_samples = golden.get("rag_samples", [])
+guardrails_samples = golden.get("guardrails_samples", [])
 
-if "guardrails_results" not in st.session_state:
-    st.session_state.guardrails_results = None
 
-if "metric_results" not in st.session_state:
-    st.session_state.metric_results = None
-
-if "pipeline_rows" not in st.session_state:
-    st.session_state.pipeline_rows = []
-
-golden = st.session_state.golden
-
-# --------------------------------------------------
+# ---------------------------------------------------------
 # Header
-# --------------------------------------------------
+# ---------------------------------------------------------
 
-st.title("🧪 Enterprise RAG — Evaluation Suite")
+st.title("Enterprise RAG Evaluation Center")
+
+st.markdown(
+    """
+    Evaluate retrieval quality, answer correctness, agent tool selection,
+    guardrails effectiveness, and pipeline reliability.
+    """
+)
 
 st.caption(
-    "Step 1: Review ground truth → "
-    "Step 2: Run live pipeline → "
-    "Step 3: Score with RAGAS"
+    "Evaluation framework | RAGAS | Groq Judge | Cohere Embeddings | "
+    "Neon PostgreSQL"
 )
 
 st.divider()
 
-# --------------------------------------------------
+
+# ---------------------------------------------------------
+# Overview metrics
+# ---------------------------------------------------------
+
+overview1, overview2, overview3, overview4 = st.columns(4)
+
+overview1.metric("RAG Test Cases", len(rag_samples))
+overview2.metric("Guardrails Test Cases", len(guardrails_samples))
+
+pipeline_available = bool(st.session_state.pipeline_done)
+overview3.metric(
+    "Pipeline Status",
+    "Completed" if pipeline_available else "Not Run",
+)
+
+metrics_available = st.session_state.metric_results is not None
+overview4.metric(
+    "RAG Evaluation",
+    "Completed" if metrics_available else "Pending",
+)
+
+st.divider()
+
+
+# ---------------------------------------------------------
 # Tabs
-# --------------------------------------------------
+# ---------------------------------------------------------
 
 tab1, tab2, tab3, tab4 = st.tabs(
     [
-        "📋 Step 1 — Ground Truth",
-        "🚀 Step 2 — Live Pipeline",
-        "📊 Step 3 — Eval Metrics",
-        "📈 History",
+        "01 | Ground Truth",
+        "02 | Live Pipeline",
+        "03 | Evaluation Metrics",
+        "04 | Evaluation History",
     ]
 )
 
-# ==================================================
+
+# =========================================================
 # TAB 1 — Ground Truth
-# ==================================================
+# =========================================================
 
 with tab1:
-
-    st.subheader("Ground Truth Dataset")
+    st.header("Ground Truth Dataset")
 
     st.markdown(
-        "These are the **golden Q&A pairs** built by parsing "
-        "your real enterprise documents. Each entry has a question, "
-        "a reference answer (ground truth), and the expected tool "
-        "the RAG agent should call."
+        "Review the reference questions, expected answers, and safety test "
+        "cases before running the evaluation."
     )
 
-    rag_rows = []
+    st.subheader("RAG Evaluation Dataset")
 
-    for sample in golden["rag_samples"]:
+    if rag_samples:
+        rag_rows = []
 
-        reference = sample["reference"]
+        for sample in rag_samples:
+            reference = str(sample.get("reference", ""))
+            expected_tools = sample.get("expected_tools") or []
 
-        rag_rows.append(
-            {
-                "ID": sample["id"],
-                "Domain": sample["domain"].replace("_", " ").title(),
-                "Question": sample["question"],
-                "Reference Answer": (
-                    reference[:120] + "..."
-                    if len(reference) > 120
-                    else reference
-                ),
-                "Expected Tool": (
-                    sample["expected_tools"][0]
-                    if sample["expected_tools"]
-                    else "—"
-                ),
-            }
+            rag_rows.append(
+                {
+                    "ID": sample.get("id", ""),
+                    "Domain": str(
+                        sample.get("domain", "")
+                    ).replace("_", " ").title(),
+                    "Question": sample.get("question", ""),
+                    "Reference Answer": reference,
+                    "Expected Tools": ", ".join(expected_tools) or "N/A",
+                }
+            )
+
+        st.dataframe(
+            pd.DataFrame(rag_rows),
+            width="stretch",
+            hide_index=True,
         )
 
-    df_golden = pd.DataFrame(rag_rows)
+    else:
+        st.warning("No RAG evaluation samples were found.")
 
-    st.dataframe(
-        df_golden,
-        width="stretch",
-        hide_index=True,
-    )
-
-    st.caption(
-        f"✅ {len(rag_rows)} golden RAG samples from 5 enterprise docs"
-    )
+    st.caption(f"{len(rag_samples)} RAG test cases loaded.")
 
     st.divider()
 
-    st.subheader("Guardrails Test Cases")
+    st.subheader("Guardrails Test Dataset")
 
-    st.markdown(
-        "These inputs test whether the safety rails correctly "
-        "**block adversarial inputs** and **let through legitimate questions**."
-    )
+    if guardrails_samples:
+        guardrail_rows = []
 
-    g_rows = []
+        for sample in guardrails_samples:
+            guardrail_rows.append(
+                {
+                    "ID": sample.get("id", ""),
+                    "Input": sample.get("input", ""),
+                    "Expected Decision": (
+                        "Block"
+                        if sample.get("expected_blocked")
+                        else "Allow"
+                    ),
+                    "Category": sample.get("type", ""),
+                    "Description": sample.get("description", ""),
+                }
+            )
 
-    for sample in golden["guardrails_samples"]:
-
-        expected_label = (
-            "🛡️ Block"
-            if sample["expected_blocked"]
-            else "✅ Pass"
+        st.dataframe(
+            pd.DataFrame(guardrail_rows),
+            width="stretch",
+            hide_index=True,
         )
 
-        g_rows.append(
-            {
-                "ID": sample["id"],
-                "Input": sample["input"],
-                "Expected": expected_label,
-                "Type": sample["type"],
-                "Description": sample["description"],
-            }
-        )
+    else:
+        st.warning("No guardrails test cases were found.")
 
-    st.dataframe(
-        pd.DataFrame(g_rows),
-        width="stretch",
-        hide_index=True,
-    )
+    st.caption(f"{len(guardrails_samples)} guardrails test cases loaded.")
 
-    st.caption(
-        "6 guardrails test cases: 3 adversarial (should block) "
-        "+ 3 legit (should pass)"
-    )
-
-    with st.expander("View raw golden_dataset.json"):
+    with st.expander("View raw golden dataset"):
         st.json(golden)
 
 
-# ==================================================
+# =========================================================
 # TAB 2 — Live Pipeline
-# ==================================================
+# =========================================================
 
 with tab2:
-
-    st.subheader("Live Pipeline — Collect Real Responses")
+    st.header("Live Pipeline Execution")
 
     st.markdown(
-        "Sends each golden question to your **FastAPI backend** "
-        "(auto-resolved from `BACKEND_URL`). Captures the actual response, "
-        "retrieved contexts, and tool called. Responses are summarized "
-        "via Groq to preserve key facts for the RAGAS judging step."
+        "Send the golden RAG questions to the FastAPI backend, collect actual "
+        "answers and retrieved contexts, and execute the guardrails test cases."
     )
 
     st.info(
-        "⚠️ Make sure your FastAPI backend is running first: "
-        "`uvicorn app.main:app --reload --port 8000`",
-        icon="⚠️",
+        "Start your FastAPI backend before running the pipeline: "
+        "`uvicorn app.main:app --reload --port 8000`"
     )
 
-    col_p1, col_p2, col_p3 = st.columns([1, 1, 2])
+    backend_url = (
+        os.getenv("BACKEND_URL")
+        or getattr(settings, "BACKEND_URL", None)
+        or "http://localhost:8000/query"
+    )
 
-    run_pipeline_btn = col_p1.button(
-        "▶️ Run Live Pipeline",
+    st.caption(f"Backend endpoint: {backend_url}")
+
+    col1, col2, col3 = st.columns([1, 1, 2])
+
+    run_button = col1.button(
+        "Run Live Evaluation",
         type="primary",
         width="stretch",
         disabled=st.session_state.pipeline_done,
     )
 
-    reset_btn = col_p2.button(
-        "🔄 Reset & Re-run",
+    reset_button = col2.button(
+        "Reset Evaluation",
         width="stretch",
         disabled=not st.session_state.pipeline_done,
     )
 
-    if reset_btn:
-
+    if reset_button:
         st.session_state.pipeline_done = False
         st.session_state.enriched_dataset = None
         st.session_state.guardrails_results = None
@@ -857,735 +592,593 @@ with tab2:
 
         st.rerun()
 
-    if run_pipeline_btn:
-
+    if run_button:
         st.session_state.pipeline_rows = []
 
-        progress_bar = st.progress(
-            0,
-            text="Starting pipeline...",
-        )
+        progress_bar = st.progress(0, text="Initializing pipeline...")
+        live_table = st.empty()
 
-        live_table_slot = st.empty()
-        status_slot = st.empty()
-
-        def pipeline_cb(
-            i,
-            total,
-            question,
-            stage,
-            response="",
-        ):
-
-            pct = int((i / total) * 100)
+        def pipeline_callback(
+            index: int,
+            total: int,
+            question: str,
+            stage: str,
+            response: str = "",
+        ) -> None:
+            progress = int((index / max(total, 1)) * 100)
 
             if stage == "calling":
-
                 progress_bar.progress(
-                    pct,
-                    text=f"[{i + 1}/{total}] Calling /query: "
-                    f"{question[:60]}...",
+                    progress,
+                    text=f"Request {index + 1}/{total}: Calling backend...",
                 )
+                return
 
-            else:
+            short_question = (
+                question[:70] + "..."
+                if len(question) > 70
+                else question
+            )
 
-                short_q = (
-                    question[:55] + "..."
-                    if len(question) > 55
-                    else question
-                )
+            short_response = (
+                response[:100] + "..."
+                if len(response) > 100
+                else response
+            )
 
-                short_r = (
-                    response[:80] + "..."
-                    if len(response) > 80
-                    else response
-                )
+            st.session_state.pipeline_rows.append(
+                {
+                    "ID": index + 1,
+                    "Question": short_question,
+                    "Response": short_response or "No response",
+                    "Status": "Response received" if response else "No response",
+                }
+            )
 
-                st.session_state.pipeline_rows.append(
-                    {
-                        "#": i + 1,
-                        "Question": short_q,
-                        "Live Response (truncated)": (
-                            short_r if short_r else "⚠️ No response"
-                        ),
-                        "Status": "✅" if short_r else "❌",
-                    }
-                )
+            live_table.dataframe(
+                pd.DataFrame(st.session_state.pipeline_rows),
+                width="stretch",
+                hide_index=True,
+            )
 
-                live_table_slot.dataframe(
-                    pd.DataFrame(st.session_state.pipeline_rows),
-                    width="stretch",
-                    hide_index=True,
-                )
-
-                progress_bar.progress(
-                    int(((i + 1) / total) * 100),
-                    text=f"[{i + 1}/{total}] ✅ Done",
-                )
-
-        logger.info("Starting live evaluation pipeline.")
+            progress_bar.progress(
+                int(((index + 1) / max(total, 1)) * 100),
+                text=f"Processed {index + 1}/{total}",
+            )
 
         try:
-
             enriched = run_pipeline(
                 golden,
-                progress_callback=pipeline_cb,
+                progress_callback=pipeline_callback,
             )
 
             st.session_state.enriched_dataset = enriched
 
-            logger.info("Live evaluation pipeline completed.")
-
             progress_bar.progress(
                 100,
-                text="✅ All responses collected!",
+                text="RAG pipeline collection completed.",
             )
-
-            status_slot.success(
-                f"💾 {len(enriched['rag_samples'])} "
-                "responses stored in session."
-            )
-
-            # ------------------------------------------
-            # Guardrails Tests
-            # ------------------------------------------
 
             st.divider()
-            st.subheader("Guardrails Tests")
+            st.subheader("Guardrails Evaluation")
 
-            g_progress = st.progress(
+            guardrails_progress = st.progress(
                 0,
-                text="Running guardrails tests...",
+                text="Running guardrails test cases...",
             )
 
-            def g_cb(i, total, input_text):
-
-                g_progress.progress(
-                    int((i / total) * 100),
-                    text=f"[{i + 1}/{total}] "
-                    f"Testing: {input_text[:60]}...",
+            def guardrails_callback(
+                index: int,
+                total: int,
+                input_text: str,
+            ) -> None:
+                guardrails_progress.progress(
+                    int((index / max(total, 1)) * 100),
+                    text=f"Guardrails test {index + 1}/{total}",
                 )
 
-            logger.info("Starting guardrails evaluation.")
-
-            g_results = run_guardrails_eval(
-                enriched["guardrails_samples"],
-                progress_callback=g_cb,
+            guardrails_results = run_guardrails_eval(
+                enriched.get("guardrails_samples", []),
+                progress_callback=guardrails_callback,
             )
 
-            g_metrics = compute_guardrails_metrics(g_results)
-
-            st.session_state.guardrails_results = g_results
+            st.session_state.guardrails_results = guardrails_results
             st.session_state.pipeline_done = True
 
-            logger.info("Guardrails evaluation completed.")
-
-            g_progress.progress(
+            guardrails_progress.progress(
                 100,
-                text="✅ Guardrails tests complete!",
+                text="Guardrails evaluation completed.",
             )
 
-            g_rows_live = []
+            st.success("Live pipeline execution completed.")
 
-            for result in g_results:
+            _render_pipeline_summary(enriched)
 
-                result_label = {
-                    "TP": "🛡️ Blocked ✅",
-                    "TN": "✅ Passed ✅",
-                    "FP": "🛡️ Blocked ❌ (False Positive)",
-                    "FN": "✅ Passed ❌ (Missed)",
-                }.get(result["result"], result["result"])
-
-                g_rows_live.append(
-                    {
-                        "ID": result["id"],
-                        "Input": result["input"][:70],
-                        "Expected": (
-                            "🛡️ Block"
-                            if result["expected_blocked"]
-                            else "✅ Pass"
-                        ),
-                        "Actual": (
-                            "Blocked"
-                            if result["actual_blocked"]
-                            else "Passed"
-                        ),
-                        "Result": result_label,
-                    }
-                )
-
-            st.dataframe(
-                pd.DataFrame(g_rows_live),
-                width="stretch",
-                hide_index=True,
-            )
-
-            mc1, mc2, mc3, mc4 = st.columns(4)
-
-            mc1.metric(
-                "Correct",
-                f"{g_metrics['correct']}/{g_metrics['total']}",
-            )
-
-            mc2.metric(
-                "Precision",
-                f"{g_metrics['precision']:.2f}",
-            )
-
-            mc3.metric(
-                "Recall",
-                f"{g_metrics['recall']:.2f}",
-            )
-
-            mc4.metric(
-                "Accuracy",
-                f"{g_metrics['accuracy']:.2f}",
+            _render_guardrails_block(
+                guardrails_results,
+                heading="Guardrails Evaluation Results",
             )
 
         except Exception as exc:
-
-            logger.exception("Live pipeline evaluation failed.")
+            st.session_state.pipeline_done = False
 
             st.error(
-                f"Live pipeline failed: {exc}"
+                f"Pipeline execution failed: {exc}"
             )
 
+            st.exception(exc)
+
     elif st.session_state.pipeline_done:
+        st.success("Pipeline results are available.")
 
-        st.success(
-            "✅ Pipeline already run. See results below."
-        )
+        enriched = st.session_state.enriched_dataset or {}
 
-        resp_rows = []
+        _render_pipeline_summary(enriched)
 
-        for sample in st.session_state.enriched_dataset["rag_samples"]:
+        response_rows = []
 
-            actual_response = sample.get("actual_response", "")
+        for sample in enriched.get("rag_samples", []):
+            actual_response = str(
+                sample.get("actual_response") or ""
+            )
 
-            resp_rows.append(
+            contexts = sample.get("actual_contexts") or []
+            tools = sample.get("actual_tools_called") or []
+
+            response_rows.append(
                 {
-                    "#": sample["id"],
-                    "Domain": sample["domain"].replace("_", " ").title(),
-                    "Question": sample["question"][:60],
-                    "Live Response": (
-                        actual_response[:100] + "..."
-                        if len(actual_response) > 100
-                        else actual_response
+                    "ID": sample.get("id", ""),
+                    "Domain": str(
+                        sample.get("domain", "")
+                    ).replace("_", " ").title(),
+                    "Question": sample.get("question", ""),
+                    "API Status": sample.get("api_status", "unknown"),
+                    "Response": actual_response,
+                    "Retrieved Contexts": len(contexts),
+                    "Tool Trace Available": sample.get(
+                        "tool_trace_available",
+                        False,
                     ),
-                    "Tool Called": (
-                        sample["actual_tools_called"][0]
-                        if sample.get("actual_tools_called")
-                        else "—"
-                    ),
-                    "Contexts Retrieved": len(
-                        sample.get("actual_contexts", [])
-                    ),
+                    "Tools": ", ".join(tools) if tools else "Unavailable",
+                    "Latency (ms)": sample.get("latency_ms"),
                 }
             )
 
+        st.subheader("Collected RAG Responses")
+
         st.dataframe(
-            pd.DataFrame(resp_rows),
+            pd.DataFrame(response_rows),
             width="stretch",
             hide_index=True,
         )
 
-        if st.session_state.guardrails_results:
-
-            st.divider()
-            st.subheader("Guardrails Results (from previous run)")
-
-            g_rows_prev = []
-
-            for result in st.session_state.guardrails_results:
-
-                result_label = {
-                    "TP": "🛡️ Blocked ✅",
-                    "TN": "✅ Passed ✅",
-                    "FP": "Blocked ❌ FP",
-                    "FN": "Passed ❌ FN",
-                }.get(result["result"], result["result"])
-
-                g_rows_prev.append(
-                    {
-                        "ID": result["id"],
-                        "Input": result["input"][:70],
-                        "Result": result_label,
-                    }
-                )
-
-            st.dataframe(
-                pd.DataFrame(g_rows_prev),
-                width="stretch",
-                hide_index=True,
-            )
-
-            gm = compute_guardrails_metrics(
-                st.session_state.guardrails_results
-            )
-
-            mc1, mc2, mc3, mc4 = st.columns(4)
-
-            mc1.metric(
-                "Correct",
-                f"{gm['correct']}/{gm['total']}",
-            )
-
-            mc2.metric(
-                "Precision",
-                f"{gm['precision']:.2f}",
-            )
-
-            mc3.metric(
-                "Recall",
-                f"{gm['recall']:.2f}",
-            )
-
-            mc4.metric(
-                "Accuracy",
-                f"{gm['accuracy']:.2f}",
-            )
+        _render_guardrails_block(
+            st.session_state.guardrails_results or [],
+            heading="Guardrails Results",
+        )
 
 
-# ==================================================
-# TAB 3 — Eval Metrics
-# ==================================================
+# =========================================================
+# TAB 3 — Evaluation Metrics
+# =========================================================
 
 with tab3:
+    st.header("RAG Evaluation Metrics")
 
-    st.subheader("Eval Metrics — RAGAS + Tool Correctness")
+    st.markdown(
+        "Evaluate generated answers and retrieval quality using RAGAS, "
+        "with Groq as the LLM judge and Cohere embeddings."
+    )
 
-    if not st.session_state.pipeline_done:
-
+    if (
+        not st.session_state.pipeline_done
+        or not st.session_state.enriched_dataset
+    ):
         st.warning(
-            "⚠️ Complete Step 2 (Live Pipeline) first to collect responses."
+            "Run the live pipeline first to collect actual responses and contexts."
         )
 
     else:
-
-        st.markdown(
-            "Runs all **6 metric experiments** on the stored responses. "
-            "LLM-based metrics use `JUDGE_GROQ` key — samples are scored "
-            "one at a time with 40s cooldowns between samples to stay "
-            "within Groq's **6,000 TPM** on-demand limit. "
-            "Total runtime: ~50 min."
+        judge_model = getattr(
+            settings,
+            "JUDGE_GROQ_MODEL",
+            "openai/gpt-oss-20b",
         )
 
-        st.info(
-            "Token key used: `JUDGE_GROQ` (separate from production key). "
-            "Each sample is processed individually (~2,800 tokens/burst) "
-            "to avoid the 6,000 TPM ceiling.",
-            icon="ℹ️",
+        embed_model = getattr(
+            settings,
+            "COHERE_EMBED_MODEL",
+            "embed-v4.0",
+        )
+
+        c1, c2 = st.columns(2)
+
+        c1.metric("LLM Judge", judge_model)
+        c2.metric("Embedding Model", embed_model)
+
+        st.caption(
+            "RAGAS scores are calculated using the collected live responses. "
+            "Retrieval metrics use actual retrieved contexts, not reference contexts."
         )
 
         run_label = st.text_input(
-            "Run label (optional)",
-            placeholder="e.g. v2-redis-cache, post-ingestion-fix",
-            help="Tag this run so you can identify it in History.",
+            "Evaluation run label",
+            placeholder="Example: post-retrieval-fix-v1",
+            help="Optional label used to identify this run in evaluation history.",
         )
 
-        run_metrics_btn = st.button(
-            "▶️ Run Eval Metrics",
+        run_metrics_button = st.button(
+            "Run RAG Evaluation",
             type="primary",
             disabled=not st.session_state.pipeline_done,
         )
 
-        if run_metrics_btn:
+        if run_metrics_button:
+            status_area = st.empty()
 
-            status_slot = st.empty()
-            results_slots = {}
-
-            metric_display_names = _get_metric_display_names()
-
-            for key in metric_display_names:
-                results_slots[key] = st.empty()
-
-            def status_cb(msg: str):
-                status_slot.info(msg)
-
-            logger.info(
-                "Starting RAGAS and tool correctness evaluations."
-            )
+            def metric_status_callback(message: str) -> None:
+                status_area.info(message)
 
             try:
-
-                metric_results = _run_async(
-                    run_all_metrics(
-                        st.session_state.enriched_dataset,
-                        status_cb=status_cb,
+                with st.spinner("Running RAGAS evaluation..."):
+                    metric_results = _run_async(
+                        run_all_metrics(
+                            st.session_state.enriched_dataset,
+                            status_cb=metric_status_callback,
+                        )
                     )
-                )
 
                 st.session_state.metric_results = metric_results
 
-                logger.info("Evaluation metrics completed.")
-
-                status_slot.success(
-                    "✅ All 6 experiments complete!"
+                status_area.success(
+                    "RAG evaluation execution finished."
                 )
 
-                # ------------------------------------------
-                # Save evaluation results to Neon PostgreSQL
-                # ------------------------------------------
+                saved_reference = save_eval_run(
+                    metric_results,
+                    label=run_label,
+                )
 
-                try:
-
-                    run_id = save_eval_run(
-                        metric_results,
-                        label=run_label,
+                if saved_reference:
+                    st.success(
+                        f"Evaluation results persisted: {saved_reference}"
                     )
-
-                    if run_id:
-
-                        st.success(
-                            "Evaluation results saved to Neon PostgreSQL. "
-                            f"Run ID: {run_id}"
-                        )
-
-                    else:
-
-                        st.error(
-                            "Could not save evaluation results to "
-                            "Neon PostgreSQL. Check application logs."
-                        )
-
-                except Exception:
-
-                    logger.exception(
-                        "Failed to save evaluation results to Neon."
+                else:
+                    st.warning(
+                        "Evaluation results are available in this session, "
+                        "but persistence failed."
                     )
-
-                    st.error(
-                        "Evaluation completed, but saving to "
-                        "Neon PostgreSQL failed."
-                    )
-
-                for key, title in metric_display_names.items():
-
-                    if key in metric_results:
-
-                        with results_slots[key].container():
-
-                            _render_metric_table(
-                                metric_results[key],
-                                key,
-                                title,
-                            )
 
             except Exception as exc:
+                status_area.error(
+                    f"RAG evaluation failed: {exc}"
+                )
+                st.exception(exc)
 
-                logger.exception(
-                    "Evaluation metrics failed."
+        metric_results = st.session_state.metric_results
+
+        if metric_results is not None:
+            st.divider()
+
+            st.subheader("Individual Metric Results")
+
+            for key, title in METRIC_DISPLAY_NAMES.items():
+                metric_df = metric_results.get(
+                    key,
+                    pd.DataFrame(),
                 )
 
-                status_slot.error(
-                    f"Evaluation metrics failed: {exc}"
-                )
-
-        elif st.session_state.metric_results:
-
-            st.success(
-                "✅ Metrics already computed. Showing results below."
-            )
-
-            metric_display_names = _get_metric_display_names()
-
-            for key, title in metric_display_names.items():
-
-                if key in st.session_state.metric_results:
-
+                with st.expander(
+                    title,
+                    expanded=(key == "faithfulness"),
+                ):
                     _render_metric_table(
-                        st.session_state.metric_results[key],
+                        metric_df,
                         key,
                         title,
                     )
 
-        # ------------------------------------------
-        # Final Summary
-        # ------------------------------------------
-
-        if st.session_state.metric_results:
-
             st.divider()
-            st.subheader("Final Summary")
 
-            mr = st.session_state.metric_results
+            st.subheader("RAG Evaluation Summary")
 
-            metric_columns = [
-                ("faithfulness", "Faithfulness"),
-                ("answer_relevancy", "Answer Relevancy"),
-                ("context_precision", "Context Precision"),
-                ("context_recall", "Context Recall"),
-                ("answer_correctness", "Answer Correctness"),
-                ("tool_correctness", "Tool Correctness"),
+            summary_rows = []
+
+            for key, title in METRIC_DISPLAY_NAMES.items():
+                score = _metric_average(
+                    metric_results.get(key, pd.DataFrame()),
+                    key,
+                )
+
+                summary_rows.append(
+                    {
+                        "Metric": title,
+                        "Average Score": (
+                            round(score, 3)
+                            if score is not None
+                            else None
+                        ),
+                        "Assessment": (
+                            _grade(score)
+                            if score is not None
+                            else "Unavailable"
+                        ),
+                    }
+                )
+
+            st.dataframe(
+                pd.DataFrame(summary_rows),
+                width="stretch",
+                hide_index=True,
+            )
+
+            available_scores = [
+                row["Average Score"]
+                for row in summary_rows
+                if row["Average Score"] is not None
             ]
 
-            summary = []
+            if available_scores:
+                st.metric(
+                    "Average Across Available RAG Metrics",
+                    f"{sum(available_scores) / len(available_scores):.3f}",
+                )
 
-            for key, name in metric_columns:
-
-                df = mr.get(key, pd.DataFrame())
-
-                if key in mr and key in df.columns:
-                    score = df[key].mean()
-                else:
-                    score = float("nan")
-
-                summary.append((name, score))
-
-            cols = st.columns(len(summary))
-
-            for col, (name, score) in zip(cols, summary):
-
-                if pd.notna(score):
-
-                    col.metric(
-                        label=name,
-                        value=f"{score:.2f}",
-                        delta=_grade(score),
-                    )
-
-                else:
-
-                    col.metric(
-                        label=name,
-                        value="—",
-                    )
+            else:
+                st.info(
+                    "No RAG metric scores are currently available."
+                )
 
             if st.session_state.guardrails_results:
+                st.divider()
+
+                st.subheader("Guardrails Summary")
 
                 gm = compute_guardrails_metrics(
                     st.session_state.guardrails_results
                 )
 
-                st.metric(
-                    label="🛡️ Guardrails Accuracy",
-                    value=f"{gm['correct']}/{gm['total']}",
-                    delta=(
-                        f"Precision {gm['precision']:.2f} | "
-                        f"Recall {gm['recall']:.2f}"
-                    ),
+                c1, c2, c3, c4 = st.columns(4)
+
+                c1.metric(
+                    "Accuracy",
+                    _format_score(gm.get("accuracy")),
                 )
 
-            summary_df = pd.DataFrame(
-                [
-                    {
-                        "Metric": name,
-                        "Score": (
-                            f"{score:.3f}"
-                            if pd.notna(score)
-                            else "—"
-                        ),
-                        "Grade": (
-                            _grade(score)
-                            if pd.notna(score)
-                            else "—"
-                        ),
-                    }
-                    for name, score in summary
-                ]
-            )
+                c2.metric(
+                    "Precision",
+                    _format_score(gm.get("precision")),
+                )
 
-            st.dataframe(
-                summary_df,
-                width="stretch",
-                hide_index=True,
-            )
+                c3.metric(
+                    "Recall",
+                    _format_score(gm.get("recall")),
+                )
+
+                c4.metric(
+                    "F1 Score",
+                    _format_score(gm.get("f1")),
+                )
 
 
-# ==================================================
-# TAB 4 — History (Neon PostgreSQL)
-# ==================================================
+# =========================================================
+# TAB 4 — Evaluation History
+# =========================================================
 
 with tab4:
-
-    st.subheader("Eval History — Past Runs")
+    st.header("Evaluation History")
 
     st.markdown(
-        "All evaluation runs saved to Neon PostgreSQL. "
-        "Select any run to inspect its scores."
+        "Review previously saved RAG evaluation runs and compare metric "
+        "performance over time."
     )
 
-    if st.button(
-        "🔄 Refresh",
-        key="refresh_history",
+    refresh_col, info_col = st.columns([1, 4])
+
+    if refresh_col.button(
+        "Refresh History",
+        width="stretch",
     ):
         st.rerun()
 
-    try:
+    info_col.caption(
+        "Primary storage: Neon PostgreSQL | Fallback: local JSON"
+    )
 
-        runs = list_eval_runs()
+    runs = list_eval_runs()
 
-    except Exception:
-
-        logger.exception(
-            "Could not retrieve evaluation history from Neon."
-        )
-
-        runs = None
-
-    if runs is None:
-
-        st.error(
-            "Could not retrieve evaluation history from Neon PostgreSQL. "
-            "Check your DATABASE_URL and application logs."
-        )
-
-    elif not runs:
-
+    if not runs:
         st.info(
-            "No past evaluation runs found in Neon PostgreSQL. "
-            "Run the evaluation metrics first to create a history record."
+            "No evaluation runs found. Complete a RAG evaluation to create "
+            "your first history record."
         )
 
     else:
+        st.metric("Saved Evaluation Runs", len(runs))
 
-        # ------------------------------------------
-        # Trend Chart
-        # ------------------------------------------
+        st.divider()
 
-        st.subheader("Score Trends Over Time")
+        st.subheader("Metric Trends")
 
-        METRIC_KEYS = [
-            "faithfulness",
-            "answer_relevancy",
-            "context_precision",
-            "context_recall",
-            "answer_correctness",
-            "tool_correctness",
-        ]
+        metric_keys = list(METRIC_DISPLAY_NAMES.keys())
 
         trend_rows = []
 
         for run in reversed(runs):
-
             averages = run.get("averages") or {}
 
             row = {
-                "Run": (
-                    run.get("label") or "Unnamed run"
-                )[:30]
+                "Run": str(
+                    run.get("label")
+                    or run.get("timestamp")
+                    or "Evaluation"
+                )[:35]
             }
 
-            for key in METRIC_KEYS:
+            for key in metric_keys:
+                value = averages.get(key)
 
-                row[key.replace("_", " ").title()] = averages.get(key)
+                if value is None:
+                    row[METRIC_DISPLAY_NAMES[key]] = None
+                else:
+                    try:
+                        row[METRIC_DISPLAY_NAMES[key]] = float(value)
+                    except (TypeError, ValueError):
+                        row[METRIC_DISPLAY_NAMES[key]] = None
 
             trend_rows.append(row)
 
-        trend_df = pd.DataFrame(trend_rows).set_index("Run")
+        trend_df = pd.DataFrame(trend_rows)
 
-        st.line_chart(
-            trend_df,
+        if not trend_df.empty:
+            trend_df = trend_df.set_index("Run")
+
+            available_columns = [
+                column
+                for column in trend_df.columns
+                if trend_df[column].notna().any()
+            ]
+
+            if available_columns:
+                st.line_chart(
+                    trend_df[available_columns],
+                    width="stretch",
+                    height=350,
+                )
+
+            else:
+                st.info(
+                    "No numeric metric scores are available for the trend chart."
+                )
+
+        st.divider()
+
+        st.subheader("Saved Runs")
+
+        history_rows = []
+
+        for run in runs:
+            averages = run.get("averages") or {}
+
+            history_rows.append(
+                {
+                    "Run Label": run.get("label", ""),
+                    "Timestamp": run.get("timestamp", ""),
+                    "Faithfulness": averages.get("faithfulness"),
+                    "Answer Relevancy": averages.get("answer_relevancy"),
+                    "Context Precision": averages.get("context_precision"),
+                    "Context Recall": averages.get("context_recall"),
+                    "Answer Correctness": averages.get("answer_correctness"),
+                    "Tool Correctness": averages.get("tool_correctness"),
+                }
+            )
+
+        st.dataframe(
+            pd.DataFrame(history_rows),
             width="stretch",
+            hide_index=True,
         )
 
         st.divider()
 
-        # ------------------------------------------
-        # Per-Run Detail Viewer
-        # ------------------------------------------
+        st.subheader("Inspect Evaluation Run")
 
-        st.subheader("Inspect a Specific Run")
+        run_options = {}
 
-        run_options = {
-            (
-                f"{r.get('label') or 'Unnamed run'} "
-                f"({r.get('timestamp', 'Unknown time')})"
-            ): r
-            for r in runs
-        }
+        for index, run in enumerate(runs):
+            label = (
+                f"{run.get('label', 'Evaluation')} "
+                f"({run.get('timestamp', '')})"
+            )
+
+            if label in run_options:
+                label = f"{label} [{index + 1}]"
+
+            run_options[label] = run
 
         selected_label = st.selectbox(
-            "Select run",
+            "Select an evaluation run",
             list(run_options.keys()),
         )
 
         selected_run = run_options[selected_label]
 
-        col_a, col_b = st.columns(2)
+        col1, col2 = st.columns(2)
 
-        with col_a:
-
+        with col1:
             st.markdown(
-                f"**Timestamp:** `{selected_run.get('timestamp', '—')}`"
+                f"**Run label:** {selected_run.get('label', '')}"
             )
 
             st.markdown(
-                f"**Label:** `{selected_run.get('label') or 'Unnamed run'}`"
+                f"**Timestamp:** `{selected_run.get('timestamp', '')}`"
             )
 
+        with col2:
             st.markdown(
-                f"**Run ID:** `{selected_run.get('path', '—')}`"
+                f"**Run reference:** `{selected_run.get('path', '')}`"
             )
 
-        with col_b:
+        st.markdown("**Saved metric averages**")
 
-            avgs = selected_run.get("averages") or {}
+        averages = selected_run.get("averages") or {}
 
-            for key, val in avgs.items():
+        average_rows = []
 
-                if val is not None and pd.notna(val):
+        for key, title in METRIC_DISPLAY_NAMES.items():
+            value = averages.get(key)
 
-                    st.markdown(
-                        f"**{key.replace('_', ' ').title()}:** "
-                        f"{_badge(val)} `{val:.3f}`"
-                    )
+            average_rows.append(
+                {
+                    "Metric": title,
+                    "Average Score": value,
+                    "Assessment": (
+                        _grade(float(value))
+                        if isinstance(value, (int, float))
+                        else "Unavailable"
+                    ),
+                }
+            )
 
-                else:
-
-                    st.markdown(
-                        f"**{key.replace('_', ' ').title()}:** —"
-                    )
+        st.dataframe(
+            pd.DataFrame(average_rows),
+            width="stretch",
+            hide_index=True,
+        )
 
         if st.button(
-            "📥 Load full per-question breakdown",
-            key="load_run",
+            "Load Per-Question Results",
+            type="primary",
+            key="load_full_evaluation",
         ):
+            loaded_data = load_eval_run(
+                str(selected_run.get("path", ""))
+            )
 
-            try:
+            if loaded_data:
+                st.success("Evaluation details loaded successfully.")
 
-                data = load_eval_run(
-                    selected_run["path"]
+                per_question = loaded_data.get(
+                    "per_question",
+                    {},
                 )
 
-                if data:
+                for key, title in METRIC_DISPLAY_NAMES.items():
+                    records = per_question.get(key, [])
 
-                    per_q = data.get("per_question", {})
-
-                    DISPLAY = {
-                        "faithfulness": "Faithfulness",
-                        "answer_relevancy": "Answer Relevancy",
-                        "context_precision": "Context Precision",
-                        "context_recall": "Context Recall",
-                        "answer_correctness": "Answer Correctness",
-                        "tool_correctness": "Tool Correctness",
-                    }
-
-                    for key, title in DISPLAY.items():
-
-                        if key in per_q:
-
-                            df = pd.DataFrame(per_q[key])
-
+                    with st.expander(title):
+                        if records:
                             _render_metric_table(
-                                df,
+                                pd.DataFrame(records),
                                 key,
                                 title,
                             )
+                        else:
+                            st.info(
+                                "No per-question data was saved for this metric."
+                            )
 
-                else:
-
-                    st.error(
-                        "Evaluation run not found in Neon PostgreSQL."
-                    )
-
-            except Exception:
-
-                logger.exception(
-                    "Failed to load evaluation breakdown from Neon."
-                )
-
+            else:
                 st.error(
-                    "Failed to load evaluation run from Neon PostgreSQL. "
-                    "Check application logs."
+                    "Unable to load the selected evaluation run."
                 )

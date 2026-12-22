@@ -1,22 +1,27 @@
-# --- UI MICROSERVICE (Streamlit chat frontend) ---
+
+# ==========================================
+# STREAMLIT CHAT UI - VERCEL CONTAINER
+# ==========================================
+
 FROM python:3.11-slim-bookworm
 
 WORKDIR /app
 
-RUN apt-get update && apt-get upgrade -y \
-    && rm -rf /var/lib/apt/lists/*
-
-# Layer-cache: install deps before copying app code
+# Install UI dependencies
 COPY requirements-ui.txt .
-RUN pip install --no-cache-dir --prefer-binary -r requirements-ui.txt
 
-# Copy only UI code
+RUN pip install --no-cache-dir --prefer-binary \
+    -r requirements-ui.txt
+
+# Copy only the chat UI
 COPY ui/ ./ui/
 
+# Runtime configuration
 ENV PYTHONUNBUFFERED=1
-ENV PORT=8501
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PORT=80
 
-EXPOSE 8501
+EXPOSE 80
 
-# Cloud Run routes to port 8501 (set via container_port in cloud_run.tf)
-CMD ["streamlit", "run", "ui/app.py", "--server.port=8501", "--server.address=0.0.0.0"]
+# Start Streamlit on the container port
+CMD ["sh", "-c", "streamlit run ui/app.py --server.address=0.0.0.0 --server.port=${PORT:-80} --server.headless=true"]

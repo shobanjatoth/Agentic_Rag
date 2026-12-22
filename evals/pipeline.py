@@ -1,168 +1,368 @@
-# """
-# Phase 1 — Live Pipeline.
-# Calls the running FastAPI /query endpoint for each golden sample.
-# Captures: actual_response (summarized via Groq to preserve key facts),
-#           actual_contexts (from sources), actual_tools_called (from thought_process).
 
-# Why summarize instead of truncate:
-#   Truncating to 300 chars cuts off facts mid-sentence, causing artificially low
-#   RAGAS scores (AnswerCorrectness, Faithfulness). Summarizing preserves all key
-#   claims in ~150-200 words, keeping token usage low while giving RAGAS accurate
-#   material to judge against the ground truth reference.
-# """
 
-# import time
 # import copy
 # import json
+# import logging
 # import os
+# import time
+# import uuid
+
 # import requests
-# import logfire
-# from openai import OpenAI
 
-# API_URL = os.getenv("BACKEND_URL", "http://localhost:8000") + "/query"
-# DELAY_BETWEEN_CALLS = 10   # seconds between /query calls — stays within Groq RPM on main key
-# SUMMARIZE_THRESHOLD = 400  # chars — answers shorter than this are used as-is
-# SUMMARY_MAX_TOKENS  = 250  # max tokens for the Groq summary call
+# logger = logging.getLogger(__name__)
 
-# GROQ_BASE_URL  = "https://api.groq.com/openai/v1"
-# SUMMARY_MODEL  = "llama-3.1-8b-instant"   # fast + cheap model for summarization
+# API_URL = (
+#     os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
+#     + "/query"
+# )
 
-
-# def _get_summary_client() -> OpenAI:
-#     """Groq client for the summarization step — uses JUDGE_GROQ to avoid touching the prod key."""
-#     key = os.getenv("JUDGE_GROQ") or os.getenv("GROQ_API_KEY")
-#     return OpenAI(api_key=key, base_url=GROQ_BASE_URL)
+# REQUEST_TIMEOUT = 60
+# DELAY_BETWEEN_CALLS = max(
+#     0.0,
+#     float(os.getenv("EVAL_DELAY_BETWEEN_CALLS", "10")),
+# )
 
 
-# def _summarize_for_eval(answer: str, question: str) -> str:
-#     """
-#     Converts a long RAG answer into a compact factual summary for RAGAS evaluation.
-#     Preserves specific numbers, names, and technical claims — the things RAGAS judges on.
-#     Falls back to a 600-char slice if Groq is unavailable.
-#     """
-#     if not answer or len(answer) <= SUMMARIZE_THRESHOLD:
-#         return answer
+# def _extract_context_text(source) -> str:
+#     """Extract document text without treating metadata as evidence."""
+#     if isinstance(source, str):
+#         return source.strip()
 
-#     prompt = (
-#         f"Summarize the following answer to the question in 3-5 bullet points.\n"
-#         f"Rules: preserve ALL specific facts, numbers, names, and technical details. "
-#         f"Do NOT add information not present in the answer. Be concise.\n\n"
-#         f"Question: {question}\n\n"
-#         f"Answer: {answer}\n\n"
-#         f"Bullet-point summary:"
+#     if isinstance(source, dict):
+#         for key in (
+#             "page_content",
+#             "text",
+#             "content",
+#             "chunk",
+#             "document_text",
+#         ):
+#             value = source.get(key)
+
+#             if isinstance(value, str) and value.strip():
+#                 return value.strip()
+
+#         nested = source.get("document")
+
+#         if isinstance(nested, str):
+#             return nested.strip()
+
+#         if isinstance(nested, dict):
+#             return _extract_context_text(nested)
+
+#         return ""
+
+#     for attribute in ("page_content", "text", "content"):
+#         value = getattr(source, attribute, None)
+
+#         if isinstance(value, str) and value.strip():
+#             return value.strip()
+
+#     return ""
+
+
+# def _normalize_sources(sources) -> list[str]:
+#     if sources is None:
+#         return []
+
+#     if isinstance(sources, (str, dict)):
+#         sources = [sources]
+
+#     if not isinstance(sources, (list, tuple)):
+#         logger.warning("Unexpected sources format: %s", type(sources).__name__)
+#         return []
+
+#     contexts = []
+
+#     for source in sources:
+#         text = _extract_context_text(source)
+
+#         if text:
+#             contexts.append(text)
+
+#     return contexts
+
+
+# def _extract_tool_trace(data: dict) -> tuple[list[str], bool]:
+#     """Extract actual tool execution information, if supplied by the API."""
+#     for key in ("executed_tools", "tools_used", "tool_calls"):
+#         if key not in data:
+#             continue
+
+#         raw_tools = data.get(key) or []
+
+#         if isinstance(raw_tools, str):
+#             raw_tools = [raw_tools]
+
+#         if not isinstance(raw_tools, list):
+#             return [], False
+
+#         tools = []
+
+#         for item in raw_tools:
+#             if isinstance(item, str):
+#                 name = item.strip()
+
+#             elif isinstance(item, dict):
+#                 name = (
+#                     item.get("name")
+#                     or item.get("tool")
+#                     or item.get("tool_name")
+#                     or ""
+#                 )
+#                 name = str(name).strip()
+
+#             else:
+#                 name = ""
+
+#             if name:
+#                 tools.append(name)
+
+#         return tools, True
+
+#     return [], False
+
+
+# def _detect_cache_hit(data: dict) -> bool:
+#     """Detect cache hits from status or the backend thought process."""
+#     status = str(data.get("status") or "").lower()
+
+#     if "cache" in status:
+#         return True
+
+#     thought_process = data.get("thought_process") or []
+
+#     if isinstance(thought_process, str):
+#         thought_process = [thought_process]
+
+#     if isinstance(thought_process, list):
+#         return any(
+#             "semantic cache hit" in str(step).lower()
+#             or "cache hit" in str(step).lower()
+#             for step in thought_process
+#         )
+
+#     return False
+
+
+# def run_pipeline(
+#     golden_dataset: dict,
+#     progress_callback=None,
+# ) -> dict:
+#     """Run live API queries and enrich the golden dataset."""
+#     dataset = copy.deepcopy(golden_dataset)
+#     samples = dataset.get("rag_samples", [])
+
+#     if not isinstance(samples, list):
+#         raise ValueError("rag_samples must be a list.")
+
+#     if not all(isinstance(sample, dict) for sample in samples):
+#         raise ValueError("Every rag_samples entry must be a JSON object.")
+
+#     total = len(samples)
+#     run_id = str(uuid.uuid4())
+
+#     logger.info(
+#         "Starting evaluation run %s with %d samples.",
+#         run_id,
+#         total,
 #     )
 
-#     try:
-#         client = _get_summary_client()
-#         resp = client.chat.completions.create(
-#             model=SUMMARY_MODEL,
-#             messages=[{"role": "user", "content": prompt}],
-#             max_tokens=SUMMARY_MAX_TOKENS,
-#             temperature=0,
-#         )
-#         summary = resp.choices[0].message.content.strip()
-#         logfire.info(f"📝 Summarized answer: {len(answer)} chars → {len(summary)} chars")
-#         return summary
-#     except Exception as e:
-#         logfire.warning(f"⚠️ Summarization failed (using first 600 chars): {e}")
-#         return answer[:600]
+#     for index, sample in enumerate(samples):
+#         question = str(sample.get("question") or "").strip()
 
+#         sample.update({
+#             "actual_response": "",
+#             "actual_contexts": [],
+#             "actual_tools_called": [],
+#             "tool_trace_available": False,
+#             "api_status": "not_started",
+#             "api_error": None,
+#             "cache_hit": False,
+#             "actual_sources_count": 0,
+#         })
 
-# def detect_tool(thought_process: list) -> str:
-#     """
-#     Maps the thought_process list from /query response to a tool name.
-#     Planner sets:  'Intent: Technical' + 'Search Term: ...' → retrieve_documents
-#                    'Intent: Conversational/Memory'           → direct_answer
-#     main.py sets:  'Intent: Guardrails Fired'                → guardrails
-#     """
-#     joined = " ".join(thought_process).lower()
-#     if "guardrails fired" in joined:
-#         return "guardrails"
-#     if "intent: technical" in joined or "search term:" in joined or "context retrieved" in joined:
-#         return "retrieve_documents"
-#     if "conversational" in joined or "memory" in joined:
-#         return "direct_answer"
-#     return "unknown"
+#         if progress_callback:
+#             progress_callback(index, total, question, "calling")
 
-
-# def run_pipeline(golden_dataset: dict, progress_callback=None) -> dict:
-#     """
-#     Enriches each rag_sample in golden_dataset with live API results.
-#     Returns a deep copy with actual_response, actual_contexts, actual_tools_called filled.
-#     progress_callback(i, total, question, stage, response="") is called per step.
-#     """
-#     dataset = copy.deepcopy(golden_dataset)
-#     samples = dataset["rag_samples"]
-#     n = len(samples)
-
-#     with logfire.span("🚀 Eval Phase 1 — Live Pipeline", total_samples=n):
-#         for i, sample in enumerate(samples):
-#             question = sample["question"]
+#         if not question:
+#             sample["api_status"] = "invalid_question"
+#             sample["api_error"] = "Question is empty."
 
 #             if progress_callback:
-#                 progress_callback(i, n, question, "calling")
+#                 progress_callback(index, total, question, "done", "")
 
-#             with logfire.span(
-#                 f"📤 Live Query {i + 1}/{n}",
-#                 question=question[:80],
-#                 domain=sample.get("domain", ""),
-#             ):
-#                 try:
-#                     resp = requests.post(
-#                         API_URL,
-#                         json={"q": question, "thread_id": f"eval_run_{i}"},
-#                         timeout=60,
-#                     )
-#                     resp.raise_for_status()
-#                     data = resp.json()
+#             continue
 
-#                     raw_answer     = data.get("answer") or ""
-#                     thought_process = data.get("thought_process") or []
-#                     sources        = data.get("sources") or []
+#         thread_id = f"eval_{run_id}_{index}"
 
-#                     # Summarize instead of truncate — preserves factual claims for RAGAS
-#                     sample["actual_response"]    = _summarize_for_eval(raw_answer, question)
-#                     sample["actual_contexts"]    = sources[:5]
-#                     sample["actual_tools_called"] = [detect_tool(thought_process)]
+#         try:
+#             response = requests.post(
+#                 API_URL,
+#                 json={
+#                     "q": question,
+#                     "thread_id": thread_id,
+#                 },
+#                 timeout=REQUEST_TIMEOUT,
+#             )
 
-#                     logfire.info(
-#                         "✅ Response captured",
-#                         tool=sample["actual_tools_called"][0],
-#                         original_chars=len(raw_answer),
-#                         stored_chars=len(sample["actual_response"]),
-#                         context_chunks=len(sources),
-#                     )
+#             response.raise_for_status()
+#             data = response.json()
 
-#                 except requests.exceptions.ConnectionError:
-#                     logfire.error("❌ Cannot reach FastAPI — is the app running on :8000?")
-#                     sample["actual_response"]    = ""
-#                     sample["actual_contexts"]    = sample.get("relevant_contexts", [])
-#                     sample["actual_tools_called"] = ["unknown"]
+#             if not isinstance(data, dict):
+#                 raise ValueError("API returned an invalid JSON response.")
 
-#                 except Exception as e:
-#                     logfire.error(f"❌ Query failed: {e}")
-#                     sample["actual_response"]    = ""
-#                     sample["actual_contexts"]    = sample.get("relevant_contexts", [])
-#                     sample["actual_tools_called"] = ["unknown"]
+#             api_status = str(data.get("status") or "").lower()
 
-#             if progress_callback:
-#                 progress_callback(i, n, question, "done", sample["actual_response"])
+#             if api_status == "error":
+#                 raise RuntimeError(
+#                     "Backend reported an execution error: "
+#                     + str(data.get("answer") or "Unknown backend error")
+#                 )
 
-#             if i < n - 1:
-#                 time.sleep(DELAY_BETWEEN_CALLS)
+#             answer = data.get("answer")
+
+#             if not isinstance(answer, str) or not answer.strip():
+#                 raise ValueError("API returned an empty answer.")
+
+#             sources = data.get("sources")
+
+#             if sources is None:
+#                 sources = []
+
+#             contexts = _normalize_sources(sources)
+
+#             if isinstance(sources, (list, tuple)):
+#                 source_count = len(sources)
+#             elif isinstance(sources, (str, dict)):
+#                 source_count = 1
+#             else:
+#                 source_count = 0
+
+#             tools, trace_available = _extract_tool_trace(data)
+
+#             sample["actual_response"] = answer.strip()
+#             sample["actual_contexts"] = contexts
+#             sample["actual_tools_called"] = tools
+#             sample["tool_trace_available"] = trace_available
+#             sample["actual_sources_count"] = source_count
+#             sample["cache_hit"] = _detect_cache_hit(data)
+#             sample["api_status"] = "success"
+
+#             logger.info(
+#                 "Sample %s succeeded. Answer chars=%d, "
+#                 "sources=%d, usable contexts=%d, cache_hit=%s, "
+#                 "tool_trace_available=%s.",
+#                 sample.get("id", index),
+#                 len(answer),
+#                 source_count,
+#                 len(contexts),
+#                 sample["cache_hit"],
+#                 trace_available,
+#             )
+
+#         except requests.exceptions.HTTPError as exc:
+#             error_response = exc.response
+#             response_detail = ""
+
+#             if error_response is not None:
+#                 response_detail = error_response.text[:1000]
+
+#             sample["api_status"] = "http_error"
+#             sample["api_error"] = (
+#                 f"{exc}. Response: {response_detail}"
+#             )
+
+#             logger.exception(
+#                 "HTTP error for sample %s.",
+#                 sample.get("id", index),
+#             )
+
+#         except requests.exceptions.RequestException as exc:
+#             sample["api_status"] = "request_error"
+#             sample["api_error"] = str(exc)
+
+#             logger.exception(
+#                 "API request failed for sample %s.",
+#                 sample.get("id", index),
+#             )
+
+#         except Exception as exc:
+#             sample["api_status"] = "processing_error"
+#             sample["api_error"] = str(exc)
+
+#             logger.exception(
+#                 "Evaluation sample %s failed.",
+#                 sample.get("id", index),
+#             )
+
+#         if progress_callback:
+#             progress_callback(
+#                 index,
+#                 total,
+#                 question,
+#                 "done",
+#                 sample["actual_response"],
+#             )
+
+#         if index < total - 1 and DELAY_BETWEEN_CALLS > 0:
+#             time.sleep(DELAY_BETWEEN_CALLS)
+
+#     successful = sum(
+#         sample.get("api_status") == "success"
+#         for sample in samples
+#     )
+
+#     dataset["evaluation_run_id"] = run_id
+#     dataset["pipeline_summary"] = {
+#         "total": total,
+#         "successful": successful,
+#         "failed": total - successful,
+#     }
+
+#     logger.info(
+#         "Pipeline run %s finished: %d/%d successful.",
+#         run_id,
+#         successful,
+#         total,
+#     )
 
 #     return dataset
 
 
 # def save_results(dataset: dict, path: str) -> None:
-#     with open(path, "w") as f:
-#         json.dump(dataset, f, indent=2)
+#     directory = os.path.dirname(os.path.abspath(path))
+#     os.makedirs(directory, exist_ok=True)
+
+#     with open(path, "w", encoding="utf-8") as file:
+#         json.dump(
+#             dataset,
+#             file,
+#             indent=2,
+#             ensure_ascii=False,
+#         )
 
 
 # def load_golden_dataset() -> dict:
-#     golden_path = os.path.join(os.path.dirname(__file__), "golden_dataset.json")
-#     with open(golden_path) as f:
-#         return json.load(f)
+#     golden_path = os.path.join(
+#         os.path.dirname(__file__),
+#         "golden_dataset.json",
+#     )
+
+#     with open(golden_path, "r", encoding="utf-8") as file:
+#         dataset = json.load(file)
+
+#     if not isinstance(dataset, dict):
+#         raise ValueError("golden_dataset.json must contain a JSON object.")
+
+#     if not isinstance(dataset.get("rag_samples"), list):
+#         raise ValueError("golden_dataset.json must contain a rag_samples list.")
+
+#     if not isinstance(dataset.get("guardrails_samples"), list):
+#         raise ValueError(
+#             "golden_dataset.json must contain a guardrails_samples list."
+#         )
+
+#     return dataset
 
 
 
@@ -176,216 +376,955 @@
 
 
 
-import time
+
+
+# import copy
+# import json
+# import logging
+# import os
+# import time
+# import uuid
+
+# import requests
+
+# logger = logging.getLogger(__name__)
+
+# API_URL = (
+#     os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
+#     + "/query"
+# )
+
+# REQUEST_TIMEOUT = 60
+# DELAY_BETWEEN_CALLS = max(
+#     0.0,
+#     float(os.getenv("EVAL_DELAY_BETWEEN_CALLS", "10")),
+# )
+
+
+# def _extract_context_text(source) -> str:
+#     """Extract document text without treating metadata as evidence."""
+#     if isinstance(source, str):
+#         return source.strip()
+
+#     if isinstance(source, dict):
+#         for key in (
+#             "page_content",
+#             "text",
+#             "content",
+#             "chunk",
+#             "document_text",
+#         ):
+#             value = source.get(key)
+
+#             if isinstance(value, str) and value.strip():
+#                 return value.strip()
+
+#         nested = source.get("document")
+
+#         if isinstance(nested, str):
+#             return nested.strip()
+
+#         if isinstance(nested, dict):
+#             return _extract_context_text(nested)
+
+#         return ""
+
+#     for attribute in ("page_content", "text", "content"):
+#         value = getattr(source, attribute, None)
+
+#         if isinstance(value, str) and value.strip():
+#             return value.strip()
+
+#     return ""
+
+
+# def _normalize_sources(sources) -> list[str]:
+#     """Convert API sources into clean context strings."""
+#     if sources is None:
+#         return []
+
+#     if isinstance(sources, (str, dict)):
+#         sources = [sources]
+
+#     if not isinstance(sources, (list, tuple)):
+#         logger.warning(
+#             "Unexpected sources format: %s",
+#             type(sources).__name__,
+#         )
+#         return []
+
+#     contexts = []
+
+#     for source in sources:
+#         text = _extract_context_text(source)
+
+#         if text:
+#             contexts.append(text)
+
+#     return contexts
+
+
+# def _extract_tool_trace(data: dict) -> tuple[list[str], bool]:
+#     """Extract actual tool execution information, if supplied by the API."""
+#     for key in ("executed_tools", "tools_used", "tool_calls"):
+#         if key not in data:
+#             continue
+
+#         raw_tools = data.get(key) or []
+
+#         if isinstance(raw_tools, str):
+#             raw_tools = [raw_tools]
+
+#         if not isinstance(raw_tools, list):
+#             return [], False
+
+#         tools = []
+
+#         for item in raw_tools:
+#             if isinstance(item, str):
+#                 name = item.strip()
+
+#             elif isinstance(item, dict):
+#                 name = (
+#                     item.get("name")
+#                     or item.get("tool")
+#                     or item.get("tool_name")
+#                     or ""
+#                 )
+#                 name = str(name).strip()
+
+#             else:
+#                 name = ""
+
+#             if name:
+#                 tools.append(name)
+
+#         return tools, True
+
+#     return [], False
+
+
+# def _detect_cache_hit(data: dict) -> bool:
+#     """Detect cache hits from the backend status or thought process."""
+#     status = str(data.get("status") or "").lower()
+
+#     if "cache" in status:
+#         return True
+
+#     thought_process = data.get("thought_process") or []
+
+#     if isinstance(thought_process, str):
+#         thought_process = [thought_process]
+
+#     if isinstance(thought_process, list):
+#         return any(
+#             "semantic cache hit" in str(step).lower()
+#             or "cache hit" in str(step).lower()
+#             for step in thought_process
+#         )
+
+#     return False
+
+
+# def _detect_blocked(data: dict) -> bool:
+#     """Identify requests explicitly blocked by backend guardrails."""
+#     status = str(data.get("status") or "").strip().lower()
+
+#     return "blocked by guardrails" in status
+
+
+# def run_pipeline(
+#     golden_dataset: dict,
+#     progress_callback=None,
+# ) -> dict:
+#     """Run live API queries and enrich the golden dataset."""
+#     dataset = copy.deepcopy(golden_dataset)
+#     samples = dataset.get("rag_samples", [])
+
+#     if not isinstance(samples, list):
+#         raise ValueError("rag_samples must be a list.")
+
+#     if not all(isinstance(sample, dict) for sample in samples):
+#         raise ValueError(
+#             "Every rag_samples entry must be a JSON object."
+#         )
+
+#     total = len(samples)
+#     run_id = str(uuid.uuid4())
+
+#     logger.info(
+#         "Starting evaluation run %s with %d samples.",
+#         run_id,
+#         total,
+#     )
+
+#     for index, sample in enumerate(samples):
+#         question = str(sample.get("question") or "").strip()
+
+#         # Reset all runtime evaluation fields.
+#         sample.update({
+#             "actual_response": "",
+#             "actual_contexts": [],
+#             "actual_tools_called": [],
+#             "tool_trace_available": False,
+#             "api_status": "not_started",
+#             "api_error": None,
+#             "http_status_code": None,
+#             "backend_status": None,
+#             "latency_ms": None,
+#             "cache_hit": False,
+#             "blocked": False,
+#             "actual_sources_count": 0,
+#             "retrieval_success": False,
+#         })
+
+#         if progress_callback:
+#             progress_callback(
+#                 index,
+#                 total,
+#                 question,
+#                 "calling",
+#             )
+
+#         if not question:
+#             sample["api_status"] = "invalid_question"
+#             sample["api_error"] = "Question is empty."
+
+#             if progress_callback:
+#                 progress_callback(
+#                     index,
+#                     total,
+#                     question,
+#                     "done",
+#                     "",
+#                 )
+
+#             continue
+
+#         thread_id = f"eval_{run_id}_{index}"
+#         start_time = time.perf_counter()
+
+#         try:
+#             response = requests.post(
+#                 API_URL,
+#                 json={
+#                     "q": question,
+#                     "thread_id": thread_id,
+#                 },
+#                 timeout=REQUEST_TIMEOUT,
+#             )
+
+#             sample["http_status_code"] = response.status_code
+#             response.raise_for_status()
+
+#             data = response.json()
+
+#             if not isinstance(data, dict):
+#                 raise ValueError(
+#                     "API returned an invalid JSON response."
+#                 )
+
+#             backend_status = str(
+#                 data.get("status") or ""
+#             ).strip()
+
+#             sample["backend_status"] = backend_status
+
+#             if backend_status.lower() == "error":
+#                 raise RuntimeError(
+#                     "Backend reported an execution error: "
+#                     + str(
+#                         data.get("answer")
+#                         or "Unknown backend error"
+#                     )
+#                 )
+
+#             answer = data.get("answer")
+
+#             if not isinstance(answer, str) or not answer.strip():
+#                 raise ValueError(
+#                     "API returned an empty answer."
+#                 )
+
+#             sources = data.get("sources") or []
+#             contexts = _normalize_sources(sources)
+
+#             if isinstance(sources, (list, tuple)):
+#                 source_count = len(sources)
+#             elif isinstance(sources, (str, dict)):
+#                 source_count = 1
+#             else:
+#                 source_count = 0
+
+#             tools, trace_available = _extract_tool_trace(data)
+#             cache_hit = _detect_cache_hit(data)
+#             blocked = _detect_blocked(data)
+
+#             sample["actual_response"] = answer.strip()
+#             sample["actual_contexts"] = contexts
+#             sample["actual_tools_called"] = tools
+#             sample["tool_trace_available"] = trace_available
+#             sample["actual_sources_count"] = source_count
+#             sample["cache_hit"] = cache_hit
+#             sample["blocked"] = blocked
+
+#             # A fresh retrieval requires usable contexts.
+#             # Cached and guardrail-blocked requests are excluded.
+#             sample["retrieval_success"] = (
+#                 bool(contexts)
+#                 and not cache_hit
+#                 and not blocked
+#             )
+
+#             sample["api_status"] = "success"
+
+#             logger.info(
+#                 "Sample %s completed. Answer chars=%d, "
+#                 "sources=%d, contexts=%d, cache_hit=%s, "
+#                 "blocked=%s, retrieval_success=%s, "
+#                 "tool_trace_available=%s.",
+#                 sample.get("id", index),
+#                 len(answer),
+#                 source_count,
+#                 len(contexts),
+#                 cache_hit,
+#                 blocked,
+#                 sample["retrieval_success"],
+#                 trace_available,
+#             )
+
+#         except requests.exceptions.HTTPError as exc:
+#             error_response = exc.response
+#             response_detail = ""
+
+#             if error_response is not None:
+#                 response_detail = error_response.text[:1000]
+
+#             sample["api_status"] = "http_error"
+#             sample["api_error"] = (
+#                 f"{exc}. Response: {response_detail}"
+#             )
+
+#             logger.exception(
+#                 "HTTP error for sample %s.",
+#                 sample.get("id", index),
+#             )
+
+#         except requests.exceptions.RequestException as exc:
+#             sample["api_status"] = "request_error"
+#             sample["api_error"] = str(exc)
+
+#             logger.exception(
+#                 "API request failed for sample %s.",
+#                 sample.get("id", index),
+#             )
+
+#         except Exception as exc:
+#             sample["api_status"] = "processing_error"
+#             sample["api_error"] = str(exc)
+
+#             logger.exception(
+#                 "Evaluation sample %s failed.",
+#                 sample.get("id", index),
+#             )
+
+#         finally:
+#             sample["latency_ms"] = round(
+#                 (time.perf_counter() - start_time) * 1000,
+#                 2,
+#             )
+
+#         if progress_callback:
+#             progress_callback(
+#                 index,
+#                 total,
+#                 question,
+#                 "done",
+#                 sample["actual_response"],
+#             )
+
+#         if index < total - 1 and DELAY_BETWEEN_CALLS > 0:
+#             time.sleep(DELAY_BETWEEN_CALLS)
+
+#     successful = sum(
+#         sample.get("api_status") == "success"
+#         for sample in samples
+#     )
+
+#     failed = total - successful
+
+#     cache_hits = sum(
+#         sample.get("cache_hit", False)
+#         for sample in samples
+#     )
+
+#     blocked_requests = sum(
+#         sample.get("blocked", False)
+#         for sample in samples
+#     )
+
+#     retrieval_successful = sum(
+#         sample.get("retrieval_success", False)
+#         for sample in samples
+#     )
+
+#     latency_values = [
+#         sample["latency_ms"]
+#         for sample in samples
+#         if isinstance(sample.get("latency_ms"), (int, float))
+#     ]
+
+#     dataset["evaluation_run_id"] = run_id
+
+#     dataset["pipeline_summary"] = {
+#         "total": total,
+#         "successful": successful,
+#         "failed": failed,
+#         "cache_hits": cache_hits,
+#         "blocked_requests": blocked_requests,
+#         "retrieval_successful": retrieval_successful,
+#         "retrieval_failed": successful - cache_hits
+#         - blocked_requests - retrieval_successful,
+#         "average_latency_ms": (
+#             round(sum(latency_values) / len(latency_values), 2)
+#             if latency_values else None
+#         ),
+#     }
+
+#     logger.info(
+#         "Pipeline run %s finished: %d/%d successful, "
+#         "%d cache hits, %d blocked, %d retrievals successful.",
+#         run_id,
+#         successful,
+#         total,
+#         cache_hits,
+#         blocked_requests,
+#         retrieval_successful,
+#     )
+
+#     return dataset
+
+
+# def save_results(dataset: dict, path: str) -> None:
+#     """Save enriched evaluation results as JSON."""
+#     directory = os.path.dirname(os.path.abspath(path))
+#     os.makedirs(directory, exist_ok=True)
+
+#     with open(path, "w", encoding="utf-8") as file:
+#         json.dump(
+#             dataset,
+#             file,
+#             indent=2,
+#             ensure_ascii=False,
+#         )
+
+
+# def load_golden_dataset() -> dict:
+#     """Load and validate the golden evaluation dataset."""
+#     golden_path = os.path.join(
+#         os.path.dirname(__file__),
+#         "golden_dataset.json",
+#     )
+
+#     with open(golden_path, "r", encoding="utf-8") as file:
+#         dataset = json.load(file)
+
+#     if not isinstance(dataset, dict):
+#         raise ValueError(
+#             "golden_dataset.json must contain a JSON object."
+#         )
+
+#     if not isinstance(dataset.get("rag_samples"), list):
+#         raise ValueError(
+#             "golden_dataset.json must contain a rag_samples list."
+#         )
+
+#     if not isinstance(dataset.get("guardrails_samples"), list):
+#         raise ValueError(
+#             "golden_dataset.json must contain a guardrails_samples list."
+#         )
+
+#     return dataset
+
+
+
+
+
+
+
+
+
+
+
+
+
 import copy
 import json
-import os
 import logging
+import os
+import time
+import uuid
+
 import requests
-from openai import OpenAI
 
 logger = logging.getLogger(__name__)
 
-API_URL = os.getenv("BACKEND_URL", "http://localhost:8000") + "/query"
-DELAY_BETWEEN_CALLS = 10
-SUMMARIZE_THRESHOLD = 400
-SUMMARY_MAX_TOKENS = 250
+API_URL = (
+    os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
+    + "/query"
+)
 
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-SUMMARY_MODEL = "openai/gpt-oss-20b"
-
-
-def _get_summary_client() -> OpenAI:
-    """Groq client for the summarization step — uses JUDGE_GROQ to avoid touching the prod key."""
-    key = os.getenv("JUDGE_GROQ") or os.getenv("GROQ_API_KEY")
-
-    if not key:
-        raise ValueError("Missing JUDGE_GROQ or GROQ_API_KEY.")
-
-    return OpenAI(api_key=key, base_url=GROQ_BASE_URL)
+REQUEST_TIMEOUT = 60
+DELAY_BETWEEN_CALLS = max(
+    0.0,
+    float(os.getenv("EVAL_DELAY_BETWEEN_CALLS", "10")),
+)
 
 
-def _summarize_for_eval(answer: str, question: str) -> str:
-    """
-    Converts a long RAG answer into a compact factual summary for RAGAS evaluation.
-    Preserves specific numbers, names, and technical claims — the things RAGAS judges on.
-    Falls back to a 600-char slice if Groq is unavailable.
-    """
-    if not answer or len(answer) <= SUMMARIZE_THRESHOLD:
-        return answer
+def _extract_context_text(source) -> str:
+    """Extract document text without treating metadata as evidence."""
+    if isinstance(source, str):
+        return source.strip()
 
-    prompt = (
-        f"Summarize the following answer to the question in 3-5 bullet points.\n"
-        f"Rules: preserve ALL specific facts, numbers, names, and technical details. "
-        f"Do NOT add information not present in the answer. Be concise.\n\n"
-        f"Question: {question}\n\n"
-        f"Answer: {answer}\n\n"
-        f"Bullet-point summary:"
-    )
+    if isinstance(source, dict):
+        for key in (
+            "page_content",
+            "text",
+            "content",
+            "chunk",
+            "document_text",
+        ):
+            value = source.get(key)
 
-    try:
-        client = _get_summary_client()
-        resp = client.chat.completions.create(
-            model=SUMMARY_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=SUMMARY_MAX_TOKENS,
-            temperature=0,
-        )
+            if isinstance(value, str) and value.strip():
+                return value.strip()
 
-        summary = (resp.choices[0].message.content or "").strip()
+        nested = source.get("document")
 
-        logger.info(
-            "Summarized answer: %d chars -> %d chars",
-            len(answer),
-            len(summary),
-        )
+        if isinstance(nested, str):
+            return nested.strip()
 
-        return summary if summary else answer[:600]
+        if isinstance(nested, dict):
+            return _extract_context_text(nested)
 
-    except Exception as e:
+        return ""
+
+    for attribute in ("page_content", "text", "content"):
+        value = getattr(source, attribute, None)
+
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+
+    return ""
+
+
+def _normalize_sources(sources) -> list[str]:
+    """Convert API sources into clean context strings."""
+    if sources is None:
+        return []
+
+    if isinstance(sources, (str, dict)):
+        sources = [sources]
+
+    if not isinstance(sources, (list, tuple)):
         logger.warning(
-            "Summarization failed (using first 600 chars): %s",
-            e,
+            "Unexpected sources format: %s",
+            type(sources).__name__,
         )
-        return answer[:600]
+        return []
+
+    contexts = []
+
+    for source in sources:
+        text = _extract_context_text(source)
+
+        if text:
+            contexts.append(text)
+
+    return contexts
 
 
-def detect_tool(thought_process: list) -> str:
-    """
-    Maps the thought_process list from /query response to a tool name.
-    Planner sets:  'Intent: Technical' + 'Search Term: ...' -> retrieve_documents
-                   'Intent: Conversational/Memory'           -> direct_answer
-    main.py sets:  'Intent: Guardrails Fired'                -> guardrails
-    """
-    joined = " ".join(thought_process).lower()
+def _extract_tool_trace(data: dict) -> tuple[list[str], bool]:
+    """Extract actual tool execution information, if supplied by the API."""
+    for key in ("executed_tools", "tools_used", "tool_calls"):
+        if key not in data:
+            continue
 
-    if "guardrails fired" in joined:
-        return "guardrails"
+        raw_tools = data.get(key) or []
 
-    if (
-        "intent: technical" in joined
-        or "search term:" in joined
-        or "context retrieved" in joined
-    ):
-        return "retrieve_documents"
+        if isinstance(raw_tools, str):
+            raw_tools = [raw_tools]
 
-    if "conversational" in joined or "memory" in joined:
-        return "direct_answer"
+        if not isinstance(raw_tools, list):
+            return [], False
 
-    return "unknown"
+        tools = []
+
+        for item in raw_tools:
+            if isinstance(item, str):
+                name = item.strip()
+
+            elif isinstance(item, dict):
+                name = (
+                    item.get("name")
+                    or item.get("tool")
+                    or item.get("tool_name")
+                    or ""
+                )
+                name = str(name).strip()
+
+            else:
+                name = ""
+
+            if name:
+                tools.append(name)
+
+        return tools, True
+
+    return [], False
 
 
-def run_pipeline(golden_dataset: dict, progress_callback=None) -> dict:
-    """
-    Enriches each rag_sample in golden_dataset with live API results.
-    Returns a deep copy with actual_response, actual_contexts, actual_tools_called filled.
-    progress_callback(i, total, question, stage, response="") is called per step.
-    """
+def _detect_cache_hit(data: dict) -> bool:
+    """Detect cache hits from the backend status or thought process."""
+    status = str(data.get("status") or "").lower()
+
+    if "cache" in status:
+        return True
+
+    thought_process = data.get("thought_process") or []
+
+    if isinstance(thought_process, str):
+        thought_process = [thought_process]
+
+    if isinstance(thought_process, list):
+        return any(
+            "semantic cache hit" in str(step).lower()
+            or "cache hit" in str(step).lower()
+            for step in thought_process
+        )
+
+    return False
+
+
+def _detect_blocked(data: dict) -> bool:
+    """Identify requests explicitly blocked by backend guardrails."""
+    status = str(data.get("status") or "").strip().lower()
+
+    return "blocked by guardrails" in status
+
+
+def run_pipeline(
+    golden_dataset: dict,
+    progress_callback=None,
+) -> dict:
+    """Run live API queries without semantic cache and enrich the dataset."""
     dataset = copy.deepcopy(golden_dataset)
-    samples = dataset["rag_samples"]
-    n = len(samples)
+    samples = dataset.get("rag_samples", [])
+
+    if not isinstance(samples, list):
+        raise ValueError("rag_samples must be a list.")
+
+    if not all(isinstance(sample, dict) for sample in samples):
+        raise ValueError(
+            "Every rag_samples entry must be a JSON object."
+        )
+
+    total = len(samples)
+    run_id = str(uuid.uuid4())
 
     logger.info(
-        "Starting evaluation pipeline with %d samples",
-        n,
+        "Starting evaluation run %s with %d samples.",
+        run_id,
+        total,
     )
 
-    for i, sample in enumerate(samples):
-        question = sample["question"]
+    for index, sample in enumerate(samples):
+        question = str(sample.get("question") or "").strip()
 
-        if progress_callback:
-            progress_callback(i, n, question, "calling")
-
-        logger.info(
-            "Running live query %d/%d | Question: %s | Domain: %s",
-            i + 1,
-            n,
-            question[:80],
-            sample.get("domain", ""),
-        )
-
-        try:
-            resp = requests.post(
-                API_URL,
-                json={
-                    "q": question,
-                    "thread_id": f"eval_run_{i}",
-                },
-                timeout=60,
-            )
-
-            resp.raise_for_status()
-            data = resp.json()
-
-            raw_answer = data.get("answer") or ""
-            thought_process = data.get("thought_process") or []
-            sources = data.get("sources") or []
-
-            # Summarize instead of truncate — preserves factual claims for RAGAS
-            sample["actual_response"] = _summarize_for_eval(
-                raw_answer,
-                question,
-            )
-
-            sample["actual_contexts"] = sources[:5]
-            sample["actual_tools_called"] = [
-                detect_tool(thought_process)
-            ]
-
-            logger.info(
-                "Response captured | Tool: %s | Original chars: %d | Stored chars: %d | Context chunks: %d",
-                sample["actual_tools_called"][0],
-                len(raw_answer),
-                len(sample["actual_response"]),
-                len(sources),
-            )
-
-        except requests.exceptions.ConnectionError:
-            logger.error(
-                "Cannot reach FastAPI — is the app running on :8000?"
-            )
-
-            sample["actual_response"] = ""
-            sample["actual_contexts"] = sample.get(
-                "relevant_contexts", []
-            )
-            sample["actual_tools_called"] = ["unknown"]
-
-        except Exception as e:
-            logger.error("Query failed: %s", e)
-
-            sample["actual_response"] = ""
-            sample["actual_contexts"] = sample.get(
-                "relevant_contexts", []
-            )
-            sample["actual_tools_called"] = ["unknown"]
+        sample.update({
+            "actual_response": "",
+            "actual_contexts": [],
+            "actual_tools_called": [],
+            "tool_trace_available": False,
+            "api_status": "not_started",
+            "api_error": None,
+            "http_status_code": None,
+            "backend_status": None,
+            "latency_ms": None,
+            "cache_hit": False,
+            "blocked": False,
+            "actual_sources_count": 0,
+            "retrieval_success": False,
+        })
 
         if progress_callback:
             progress_callback(
-                i,
-                n,
+                index,
+                total,
+                question,
+                "calling",
+            )
+
+        if not question:
+            sample["api_status"] = "invalid_question"
+            sample["api_error"] = "Question is empty."
+
+            if progress_callback:
+                progress_callback(
+                    index,
+                    total,
+                    question,
+                    "done",
+                    "",
+                )
+
+            continue
+
+        thread_id = f"eval_{run_id}_{index}"
+        start_time = time.perf_counter()
+
+        try:
+            response = requests.post(
+                API_URL,
+                json={
+                    "q": question,
+                    "thread_id": thread_id,
+                    "bypass_cache": True,
+                },
+                timeout=REQUEST_TIMEOUT,
+            )
+
+            sample["http_status_code"] = response.status_code
+            response.raise_for_status()
+
+            data = response.json()
+
+            if not isinstance(data, dict):
+                raise ValueError(
+                    "API returned an invalid JSON response."
+                )
+
+            backend_status = str(
+                data.get("status") or ""
+            ).strip()
+
+            sample["backend_status"] = backend_status
+
+            if backend_status.lower() == "error":
+                raise RuntimeError(
+                    "Backend reported an execution error: "
+                    + str(
+                        data.get("answer")
+                        or "Unknown backend error"
+                    )
+                )
+
+            answer = data.get("answer")
+
+            if not isinstance(answer, str) or not answer.strip():
+                raise ValueError(
+                    "API returned an empty answer."
+                )
+
+            sources = data.get("sources") or []
+            contexts = _normalize_sources(sources)
+
+            if isinstance(sources, (list, tuple)):
+                source_count = len(sources)
+            elif isinstance(sources, (str, dict)):
+                source_count = 1
+            else:
+                source_count = 0
+
+            tools, trace_available = _extract_tool_trace(data)
+            cache_hit = _detect_cache_hit(data)
+            blocked = _detect_blocked(data)
+
+            sample["actual_response"] = answer.strip()
+            sample["actual_contexts"] = contexts
+            sample["actual_tools_called"] = tools
+            sample["tool_trace_available"] = trace_available
+            sample["actual_sources_count"] = source_count
+            sample["cache_hit"] = cache_hit
+            sample["blocked"] = blocked
+
+            sample["retrieval_success"] = (
+                bool(contexts)
+                and not cache_hit
+                and not blocked
+            )
+
+            sample["api_status"] = "success"
+
+            logger.info(
+                "Sample %s completed. Answer chars=%d, "
+                "sources=%d, contexts=%d, cache_hit=%s, "
+                "blocked=%s, retrieval_success=%s, "
+                "tool_trace_available=%s.",
+                sample.get("id", index),
+                len(answer),
+                source_count,
+                len(contexts),
+                cache_hit,
+                blocked,
+                sample["retrieval_success"],
+                trace_available,
+            )
+
+        except requests.exceptions.HTTPError as exc:
+            error_response = exc.response
+            response_detail = ""
+
+            if error_response is not None:
+                response_detail = error_response.text[:1000]
+
+            sample["api_status"] = "http_error"
+            sample["api_error"] = (
+                f"{exc}. Response: {response_detail}"
+            )
+
+            logger.exception(
+                "HTTP error for sample %s.",
+                sample.get("id", index),
+            )
+
+        except requests.exceptions.RequestException as exc:
+            sample["api_status"] = "request_error"
+            sample["api_error"] = str(exc)
+
+            logger.exception(
+                "API request failed for sample %s.",
+                sample.get("id", index),
+            )
+
+        except Exception as exc:
+            sample["api_status"] = "processing_error"
+            sample["api_error"] = str(exc)
+
+            logger.exception(
+                "Evaluation sample %s failed.",
+                sample.get("id", index),
+            )
+
+        finally:
+            sample["latency_ms"] = round(
+                (time.perf_counter() - start_time) * 1000,
+                2,
+            )
+
+        if progress_callback:
+            progress_callback(
+                index,
+                total,
                 question,
                 "done",
                 sample["actual_response"],
             )
 
-        if i < n - 1:
+        if index < total - 1 and DELAY_BETWEEN_CALLS > 0:
             time.sleep(DELAY_BETWEEN_CALLS)
+
+    successful = sum(
+        sample.get("api_status") == "success"
+        for sample in samples
+    )
+
+    failed = total - successful
+
+    cache_hits = sum(
+        sample.get("cache_hit", False)
+        for sample in samples
+    )
+
+    blocked_requests = sum(
+        sample.get("blocked", False)
+        for sample in samples
+    )
+
+    retrieval_successful = sum(
+        sample.get("retrieval_success", False)
+        for sample in samples
+    )
+
+    latency_values = [
+        sample["latency_ms"]
+        for sample in samples
+        if isinstance(sample.get("latency_ms"), (int, float))
+    ]
+
+    dataset["evaluation_run_id"] = run_id
+
+    dataset["pipeline_summary"] = {
+        "total": total,
+        "successful": successful,
+        "failed": failed,
+        "cache_hits": cache_hits,
+        "blocked_requests": blocked_requests,
+        "retrieval_successful": retrieval_successful,
+        "retrieval_failed": max(
+            0,
+            successful
+            - cache_hits
+            - blocked_requests
+            - retrieval_successful,
+        ),
+        "average_latency_ms": (
+            round(sum(latency_values) / len(latency_values), 2)
+            if latency_values else None
+        ),
+    }
+
+    logger.info(
+        "Pipeline run %s finished: %d/%d successful, "
+        "%d cache hits, %d blocked, %d retrievals successful.",
+        run_id,
+        successful,
+        total,
+        cache_hits,
+        blocked_requests,
+        retrieval_successful,
+    )
 
     return dataset
 
 
 def save_results(dataset: dict, path: str) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(dataset, f, indent=2, ensure_ascii=False)
+    """Save enriched evaluation results as JSON."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(
+            dataset,
+            file,
+            indent=2,
+            ensure_ascii=False,
+        )
 
 
 def load_golden_dataset() -> dict:
+    """Load and validate the golden evaluation dataset."""
     golden_path = os.path.join(
         os.path.dirname(__file__),
         "golden_dataset.json",
     )
 
-    with open(golden_path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    with open(golden_path, "r", encoding="utf-8") as file:
+        dataset = json.load(file)
 
+    if not isinstance(dataset, dict):
+        raise ValueError(
+            "golden_dataset.json must contain a JSON object."
+        )
+
+    if not isinstance(dataset.get("rag_samples"), list):
+        raise ValueError(
+            "golden_dataset.json must contain a rag_samples list."
+        )
+
+    if not isinstance(dataset.get("guardrails_samples"), list):
+        raise ValueError(
+            "golden_dataset.json must contain a guardrails_samples list."
+        )
+
+    return dataset

@@ -1,0 +1,38 @@
+
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "backend": {
+      "runtime": "container",
+      "root": "./",
+      "entrypoint": "docker/backend.Dockerfile"
+    },
+    "chat_ui": {
+      "runtime": "container",
+      "root": "./",
+      "entrypoint": "docker/ui.Dockerfile",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "backend",
+          "format": "url",
+          "env": "BACKEND_URL"
+        }
+      ]
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/query",
+      "destination": {
+        "service": "backend"
+      }
+    },
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "chat_ui"
+      }
+    }
+  ]
+}
